@@ -165,6 +165,8 @@ class TaskState:
                 brief = {k: report[k] for k in fields if k in report}
                 for key, names in (('phrase_search', ('ranking_policy', 'rank_policy')),
                                    ('phrase_intent', ('status', 'requested', 'max_logit_shift', 'active_operations', 'learned_status', 'temperature', 'top_p')),
+                                   ('configuration_groups', ('enabled', 'events', 'observable', 'recognized', 'overlapping', 'changes', 'mean_confidence')),
+                                   ('strict_inner', ('mode', 'status', 'error', 'confirmed', 'uncertain')),
                                    ('levare_review', ('status', 'accepted_transactions')),
                                    ('music_gap_recovery', ('count',)),
                                    ('rhythm_structure', ('context_refreshes', 'refreshes_with_reference', 'mean_reference_score'))):
@@ -300,6 +302,9 @@ class WebUIHandler(BaseHTTPRequestHandler):
                                               "composer_v2_training": True,
                                               "levare_v1_training": True,
                                               "levare_v1_generation": True,
+                                              "levare_v2_training": True,
+                                              "levare_v2_generation": True,
+                                              "strict_inner": True,
                                               "candidate_pools": True,
                                               "candidate_chart_review": True,
                                               'candidate_review_filters': True,
@@ -2160,8 +2165,17 @@ def _update_composer_progress(task: TaskState, line: str) -> None:
         if "optimizer_steps" in data: task.result["optimizer_steps"] = data["optimizer_steps"]
         if prefix == "composer_v2_runtime":
             task.result["composer_v2_stage"] = stage
-            task.result["progress_indeterminate"] = stage == "preparation"
+            task.result["progress_indeterminate"] = stage == "preparation" or stage.startswith("hand_label_cache_")
+            if stage == 'hand_label_cache_ready':
+                task.result.setdefault('composer_v2_hand_labels', {})[data['split']] = {
+                    key: data.get(key) for key in ('charts', 'unique_selected', 'hits', 'built', 'no_labels', 'seconds')
+                }
+            if stage == 'levare_group_reader_ready':
+                task.result['levare_group_reader'] = data
             task.message = {"preparation": "准备谱面与音频特征", "training": "开始训练",
+                            "hand_label_cache_start": "准备手顺标注", "hand_label_cache_build": "建立手顺缓存",
+                            "hand_label_cache_ready": "手顺缓存已就绪", "levare_free_phrases_ready": "整段写法已就绪",
+                            "levare_group_reader_ready": "配置组读谱初始化完成", "model_migration": "已迁移模型权重",
                             "failed": "任务失败"}.get(stage, "更新运行配置")
         elif prefix == "composer_v2_prepare":
             task.result["composer_v2_stage"] = "preparation"
@@ -3092,7 +3106,7 @@ def _is_event_family(family: str | None) -> bool:
 def _requested_model_family(payload: dict[str, Any]) -> str:
     family = str(payload.get("model_family", EVENT_MODEL_FAMILY)).strip().lower()
     if family not in EVENT_FAMILIES | {LEGACY_MODEL_FAMILY, "song_form_v1", "song_form_v2", "chart_stream_v1", COMPOSER_MODEL_FAMILY} | COMPOSER_V2_SCHEMAS.keys():
-        raise ValueError("model family 只能是 levare_v1、chart_composer_v2、chart_stream_v1、chart_composer_v1、song_form_v2、song_form_v1、event_v1、event_ctx_v1 或 legacy_frame_v2")
+        raise ValueError("model family 只能是 levare_v2、levare_v1、chart_composer_v2、chart_stream_v1、chart_composer_v1、song_form_v2、song_form_v1、event_v1、event_ctx_v1 或 legacy_frame_v2")
     return family
 
 

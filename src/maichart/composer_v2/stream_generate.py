@@ -16,6 +16,7 @@ from .generate import WindowSampler,_sample,_atom_heads,_new_guard,_check_window
 from .audio_metadata import resolve_chart_metadata
 from maichart.event_timing import EventPoint
 from .song_package import write_generated_chart
+from maichart.levare.family import LEVARE_FAMILIES, LEVARE_V2_FAMILY
 from maichart.composer.event_set_codec import _atoms
 
 
@@ -174,6 +175,7 @@ class EventSampler(WindowSampler):
         self.record_probabilities=bool(need_probabilities and getattr(args,'candidates',2)>1
             and getattr(args,'_candidate_audit_active',True))
         self.last_probability_event=None;self._probability=None
+        self._group_snapshot = item.get('_group_snapshot')
         self._reset_query_buffers()
         self.args=args;self._active_guard=None;self._forward_cache=None
         self.condition_guidance=getattr(song,'_condition_guidance',None)
@@ -192,6 +194,12 @@ class EventSampler(WindowSampler):
 
     def _reset_query_buffers(self):
         self._decoded_ids=();self._query_ids=()
+        self._group_timeline = None
+        if (getattr(self, '_group_snapshot', None) is not None and self.batch.get('group_ready', True) and
+                self.batch.get('intent_mode','auto') == 'auto' and self.batch.get('intent_strength',1.) > 0):
+            from maichart.levare.group_data import StreamingGroups
+            self._group_timeline = StreamingGroups(self._group_snapshot, self.codec, self.song.clock,
+                                                    self.model.levare_group, self.batch, self.cache['levare_plan'])
         self._committed_query=None
         self._step_music=None
         self._clock_states=[];self._clocks=[]
@@ -528,6 +536,10 @@ class EventSampler(WindowSampler):
                 self._hand_buffer[0,retained_hand:len(ids)].copy_(torch.from_numpy(new_rows),non_blocking=True)
             query['hand_timeline']=self._hand_buffer[:,start:len(ids)]
             query['hand_timeline_start']=start
+        if self._group_timeline is not None and layout_history is None:
+            query['levare_group_step'] = self._group_timeline.read(target, len(self.prefix), start)
+        else:
+            query['levare_skip_groups'] = True
         query.update(self._music_inputs(clocks,start,query.get('single_step_clock')))
         query.update(curve_query_start=start,reference_evidence_start=start,paired_music_start=start)
         if getattr(self.dataset,'onset_readout_policy','off') != 'off':
@@ -907,12 +919,16 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     from .data import ComposerV2Song,_beats_at_seconds
     from maichart.tempo_clock import TempoClock
     config=model.config;clock=TempoClock(tempo,first)
-    levare = getattr(config, 'family', None) == 'levare_v1'
+    family = getattr(config, 'family', 'chart_composer_v2')
+    levare = family in LEVARE_FAMILIES
+    designer = 'ChroMAI Levare' if levare else 'Composer v2 continuous'
+    if family == LEVARE_V2_FAMILY:
+        designer = 'ChroMAI Levare v2'
     raw_difficulty=getattr(args,'difficulty',None)
     chart_meta=resolve_chart_metadata(audio_path,level=args.level,
         title=getattr(args,'title',None),artist=getattr(args,'artist',None),
         designer=getattr(args,'designer',None),difficulty=5 if raw_difficulty is None else raw_difficulty,
-        default_designer='ChroMAI Levare' if levare else 'Composer v2 continuous')
+        default_designer=designer)
     from .generation_progress import get_progress
     progress=get_progress(args)
     progress.update(force=True,stage='encoding_audio',audio_duration_sec=float(audio.duration_sec))
@@ -943,9 +959,9 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     song.summary=dict(audio.summary(160));song.summary['beats']=_beats_at_seconds(clock,song.summary['times_sec'])
     dataset_type = StreamDataset
     if levare:
-        from maichart.levare.data import LevareDataset
+        from maichart.levare.family import dataset_type as levare_dataset
         from .stream_data import _song_cache_key
-        dataset_type = LevareDataset
+        dataset_type = levare_dataset(family)
         song.stream_cache_key = _song_cache_key(song)
     dataset=dataset_type.__new__(dataset_type)
     if levare:
@@ -1013,6 +1029,8 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         sampler_options['intent_options'] = dict(intent_mode=intent_mode, intent_seed=intent_seed,
             intent_strength=intent_strength, intent_temperature=intent_temperature, intent_top_p=intent_top_p,
             intent_song_keys=[audio.identity.get('audio_sha256') or ''])
+        if family == LEVARE_V2_FAMILY:
+            sampler_options['intent_options']['group_ready'] = int(model.levare_group.updates) > 0
     elif intent_mode == 'auto' and checkpoint_intent == INTENT_POLICY:
         # This mapping caches the first plan across all samplers in this run.
         # Intent sampling derives its own stream without advancing timing or action RNG.
@@ -1445,12 +1463,13 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     progress.update(force=True,stage='exporting',events=len(points))
     from .tail_guard import cleanup
     points,tail_report=cleanup(points,tempo,first,guard)
+    strict_report = guard.strict_inner_report(points)
     export_end=Fraction(math.ceil(end*config.ticks_per_beat),config.ticks_per_beat)
     output=write_generated_chart(args.output, points, package_audio=audio_path if getattr(args, "song_package", False) else None,tempo_changes=[t for t in tempo if t.beat<=end],bpm=tempo[0].bpm,
         first=first,end_beat=export_end,title=chart_meta['title'],artist=chart_meta['artist'],
         designer=chart_meta['designer'],difficulty=chart_meta['difficulty'],
         level=chart_meta['level_label'],strict_notes=False,explicit_taps=True)
-    report=dict(family='levare_v1' if levare else 'chart_composer_v2',sequence_policy=config.sequence_policy,eos_policy='actual_chart_end_only',
+    report=dict(family=family,strict_inner=strict_report,sequence_policy=config.sequence_policy,eos_policy='actual_chart_end_only',
         checkpoint=str(args.checkpoint),audio=str(audio_path),output=str(output),seed=args.seed,
         level=args.level,level_label=chart_meta['level_label'],title=chart_meta['title'],
         artist=chart_meta['artist'],designer=chart_meta['designer'],difficulty=chart_meta['difficulty'],
@@ -1480,6 +1499,10 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         rhythm_structure=_reference_report(dataset.structure_policy,references,
                                            requested=requested_selection,selection=dataset.reference_selection))
     report['cpu_runtime']=getattr(args,'cpu_runtime',None)
+    if family == LEVARE_V2_FAMILY:
+        from maichart.levare.group_data import report_groups
+        report['configuration_groups'] = report_groups(points, clock, model, levare_plan,
+                                                       sampler_options['intent_options'])
     if levare:
         report['levare_review'] = levare_review_report
         report['rhythm_structure'] = dict(policy='levare_acoustic_reference_v1',
@@ -1673,4 +1696,5 @@ def _reference_report(policy,references,*,requested='auto',selection='model'):
 def _generation_settings(args,device):
     keys=('level','seed','temperature','top_p','action_temperature','action_top_p','onset_strength','reference_selection','reference_strength','recent_configuration_strength','intensity_curve','intensity_strength','intercept_tap_on_slide','tap_on_slide_threshold_ms','intercept_slide_head_tap','touch_reachability_policy','touch_cohold_radius','forward_feasibility','forward_tap_on_slide_ms','self_refine','candidates','phrase_search','phrase_rank_policy','phrase_beats','phrase_commit_beats','cpu_threads','device','cache_dir',
         'window_retries','rollback_windows','exhaustion_policy','max_events','condition','radar_style_guidance','eos_suppression','recover_music_gaps','bpm','first','tempo_map','meter_map','tempo_detection','tempo_octave_policy','downbeat_alignment','record_candidate_probabilities','reuse_candidate_phrase','configuration_recovery','audio_device','inference_backend','intent_mode','intent_strength','intent_temperature','intent_top_p')
-    return {**{key:getattr(args,key,None) for key in keys},'effective_device':str(device)}
+    return {**{key:getattr(args,key,None) for key in keys},'strict_inner':getattr(args,'strict_inner','off'),
+            'effective_device':str(device)}

@@ -11,6 +11,7 @@ def options(args):
 
 
 def playability_options(args):
+    from maichart.generation.muri.strict_inner import validate_mode
     from maichart.generation.muri.touch_reachability import (
         DEFAULT_COHOLD_RADIUS,
         validate_touch_reachability,
@@ -22,6 +23,7 @@ def playability_options(args):
     )
     return {
         **base,
+        'strict_inner':validate_mode(getattr(args, 'strict_inner', 'off')),
         'touch_reachability_policy': touch_policy,
         'touch_cohold_radius': touch_radius,
         'intercept_slide_head_tap': bool(getattr(args, 'intercept_slide_head_tap', False)),
@@ -46,6 +48,8 @@ def configure(guard,settings):
         if 'touch_cohold_radius' in settings:
             updates['touch_cohold_radius']=float(settings['touch_cohold_radius'])
         guard.config=replace(guard.config,**updates)
+        if 'strict_inner' in settings:
+            guard.configure_strict_inner(settings['strict_inner'])
     return guard
 
 
@@ -57,7 +61,7 @@ def cleanup(points,tempo,first,guard):
     if not settings['enabled']:return points,report
     # Only TapOnSlide may be repaired. Native warnings and other kinds retain
     # their independent report/enforce contracts; no global proximity rule.
-    config=replace(guard.config,conflict_repair_mode='local',note_repair_mode='delete',
+    config=replace(guard.config,conflict_repair_mode='local',note_repair_mode='delete',strict_inner='off',
         conflict_kind_modes={k:'enforce' if k=='TapOnSlide' else 'report'
                              for k in CONFLICT_KINDS})
     current=list(points)

@@ -1,0 +1,124 @@
+"""CPU smoke test for family routing, v1 migration and exact v2 recovery."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from unittest.mock import patch
+import wave
+
+
+def fixture(root, *, holdout=False):
+    split = 'holdout' if holdout else 'train'
+    audio = root / f'{split}.wav'
+    with wave.open(str(audio), 'wb') as stream:
+        stream.setparams((1, 2, 24000, 0, 'NONE', 'PCM'))
+        stream.writeframes(bytes(24000 * 2 * (13 if holdout else 12)))
+    chart = root / f'{split}.txt'
+    contacts = ('1,2,3,4,', '1,2,1,2,', '1-5[8:1],,,6,', '7,6,5,4,')
+    if holdout:
+        contacts = tuple(reversed(contacts))
+    chart.write_text('&first=0\n&lv_5=12\n&inote_5=(120){8}' + ''.join(contacts) * 2 + 'E\n',
+                     encoding='utf-8')
+    manifest = root / f'{split}.json'
+    manifest.write_text(json.dumps(dict(songs=[dict(
+        song_id=split, maidata_path=str(chart), audio_path=str(audio),
+        difficulties=[dict(difficulty_index=5, level_raw='12', has_chart=True)])])), encoding='utf-8')
+    return manifest
+
+
+def check(root):
+    import torch
+    from maichart.composer_v2.checkpoint import inspect_payload, read, save, schema_for
+    from maichart.composer_v2.train import parser, train
+    from maichart.composer_v2.training_output import check_destination, weight_names
+
+    shared = [
+        '--manifest', str(fixture(root)), '--cache-dir', str(root / 'cache'),
+        '--device', 'cpu', '--prepare-device', 'cpu', '--audio-backend', 'native',
+        '--cpu-threads', '1', '--hand-label-workers', '1', '--difficulty-source', 'declared',
+        '--d-model', '32', '--layers', '1', '--nhead', '4', '--dim-feedforward', '64',
+        '--audio-layers', '1', '--song-layers', '1', '--max-tokens', '256', '--refresh-events', '4',
+        '--batch-size', '1', '--grad-accumulation', '2', '--epochs', '2', '--warmup-steps', '0',
+        '--log-interval', '1', '--checkpoint-interval-steps', '1', '--save-every', '1',
+    ]
+
+    def run(family, directory, *args):
+        options = parser().parse_args([*shared, '--family', family, '--checkpoint-dir', str(directory), *args])
+        log = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(log):
+                state = train(options)
+            if options.validation_manifest and family == 'levare_v2':
+                records = [json.loads(line.partition(' ')[2]) for line in log.getvalue().splitlines()
+                           if line.startswith('composer_v2_progress ')]
+                assert any(row.get('validation_levare_group_mass', 0) > 0 and
+                           sum(row['validation_group_choices']) >= row['validation_group_examples'] > 0 and
+                           row['validation_levare_recognition_loss'] > 0 for row in records)
+            return state
+        except Exception:
+            print(log.getvalue())
+            raise
+
+    v1, v2 = 'levare_v1', 'levare_v2'
+    source = root / 'source'
+    run(v1, source, '--max-steps', '1')
+    parent = source / weight_names(v1)[2]
+    assert inspect_payload(read(parent))['can_init']
+    try:
+        check_destination(source, 'fresh', None, v2)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('v2 would overwrite a v1 model directory')
+    target = root / 'upgrade'
+    last, best, inference = (target / name for name in weight_names(v2))
+    interrupt = root / 'interrupted.pt'
+
+    def capture_boundary(path, payload):
+        save(path, payload)
+        if path == last and payload['training_state']['optimizer_steps'] == 2:
+            save(interrupt, payload)
+
+    with patch('maichart.composer_v2.train.save', capture_boundary):
+        run(v2, target, '--init-checkpoint', str(parent), '--lr', '0.000005', '--max-steps', '3')
+    assert best.is_file()
+    exported = read(inference)
+    inspected = inspect_payload(exported)
+    assert inspected['valid'] and not inspected['can_resume'], inspected['error']
+    assert inspected['family'] == v2 and inspected['schema'] == schema_for(v2)
+    assert inspected['generation_capabilities']['configuration_groups']
+    assert inspected['training_capabilities']['levare_group_updates'] == 3
+    assert inspected['config']['intensity_policy'] == 'rate_curve_enhanced_v1'
+    assert inspected['training_contract']['slide_route_learning'] == 'route_mix_v1'
+    assert inspected['parameter_audit']['levare_group_parameters'] > 0
+    assert inspected['parameter_audit']['levare_group_base_lr'] == .0001
+    assert inspected['supervision_audit']['levare_losses']['levare_group_mass'] > 0
+    incomplete = dict(exported['model_state_dict'])
+    incomplete.pop('levare_group.updates')
+    assert not inspect_payload(dict(exported, model_state_dict=incomplete))['can_generate']
+    state = run(v2, root / 'resume', '--resume', str(interrupt), '--lr', '0.000005', '--max-steps', '3')
+    assert state['optimizer_steps'] == 3
+    continued = read(root / 'resume' / last.name)
+    assert inspect_payload(continued)['can_resume']
+    assert int(continued['model_state_dict']['levare_group.updates']) == 3
+    for name, value in exported['model_state_dict'].items():
+        torch.testing.assert_close(value, continued['model_state_dict'][name], rtol=0, atol=0)
+    fresh = root / 'fresh'
+    run(v2, fresh, '--max-steps', '1', '--validation-manifest', str(fixture(root, holdout=True)),
+        '--validation-max-batches', '1')
+    assert inspect_payload(read(fresh / last.name))['can_resume']
+    print('PASS: Levare v2 fresh, v1 migration, inference, resume and group validation on CPU')
+
+
+if __name__ == '__main__':
+    if len(sys.argv) == 2:
+        check(Path(sys.argv[1]))
+    else:
+        # Let the child release all memory-mapped files before Windows removes the fixture.
+        with tempfile.TemporaryDirectory(prefix='levare_v2_contract_') as directory:
+            subprocess.run([sys.executable, __file__, directory], check=True,
+                           env=dict(os.environ, CUDA_VISIBLE_DEVICES='-1'))

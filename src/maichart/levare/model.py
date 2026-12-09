@@ -11,7 +11,7 @@ from .data import ACTION_ROLES, LIFT, MUSIC_DIM, RELATION_DIM, MAX_CHANGES, audi
 from .training_gru import TrainingGRU
 from .selection import ActionSelector, choose_actions
 from .sections import anchor_profile, edited_section_density, section_event_density
-from .family import PHRASE_SELECTOR, PHRASE_WRITER
+from .family import PHRASE_SELECTOR, PHRASE_WRITER, LEVARE_V2_FAMILY
 from .phrase_codes import CODE_COUNT, PhraseCodes, nucleus
 
 
@@ -75,6 +75,20 @@ class Levare(ComposerV2):
                 1. if value.startswith(('N:', 'S:')) else .55 if value.startswith('P:')
                 else .35 if i == codec.event_end_id else 0. for i, value in enumerate(codec.tokens)]), persistent=False)
         self.levare_phrase_scope = None
+        if config.family == LEVARE_V2_FAMILY:
+            from .groups import ConfigurationGroups, KINDS, PATHS
+            from maichart.composer_v2.motion_writing import SHAPES
+            self.levare_group = ConfigurationGroups(width)
+            components = {f'P:{i+1}': i for i in range(8)}
+            components.update({f'N:{kind}': 8+i for i, kind in enumerate(KINDS)})
+            components.update({f'S:{token}': 8+len(KINDS)+PATHS.index(shape)
+                               for token, shape in SHAPES.items()})
+            pairs = [(i, components[token]) for i, token in enumerate(codec.tokens) if token in components]
+            self.register_buffer('group_components', torch.tensor([i for i, _ in pairs], dtype=torch.long),
+                                 persistent=False)
+            self.register_buffer('group_columns', torch.tensor([c for _, c in pairs], dtype=torch.long),
+                                 persistent=False)
+            self.group_tap_id = codec.ids.get('N:tap', -1)
         self._levare_cache = {}
 
     def _clear_inference_caches(self):
@@ -233,7 +247,10 @@ class Levare(ComposerV2):
         # rows in training and all ordinary evaluation use the predicted plan.
         if self.training and 'levare_plan_actions' in batch:
             known = batch['levare_plan_mask']
-            guide = known.any(1, keepdim=True) & (torch.rand((len(mask), 1), device=mask.device) < .5)
+            probability = .5
+            if hasattr(self, 'levare_group'):
+                probability *= max(0., 1. - self.levare_group.progress / .6)
+            guide = known.any(1, keepdim=True) & (torch.rand((len(mask), 1), device=mask.device) < probability)
             def mix(predicted, field):
                 target = F.pad(batch['levare_plan_' + field], (0, predicted.size(1) - known.size(1)))
                 return torch.where(guide, target, predicted)
@@ -469,6 +486,22 @@ class Levare(ComposerV2):
             x = x + self._read_edit(x, beats, batch['levare_review'])
         return x
 
+    def group_signal(self, batch, cache, start, length):
+        if (not batch.get('group_ready', True) or batch.get('levare_skip_groups')
+                or batch.get('intent_mode') in ('off', 'learned') or not batch.get('intent_strength', 1.)):
+            return None
+        step = batch.get('levare_group_step')
+        if step is not None:
+            return step
+        if 'levare_group_index' not in batch:
+            return None
+        result = cache.get('configuration_groups')
+        if result is None:
+            result = self.levare_group(batch, cache['levare_plan'])
+        delta = result['causal' if batch.get('levare_auxiliary_decode') else 'delta']
+        address = batch['levare_group_index'][:, start:start+length]
+        return _gather(F.pad(delta, (0, 0, 1, 0)), address)
+
     def _draft_context(self, events, beats, valid, music, grid, music_mask):
         near = _nearest(grid, music_mask, beats)
         events = events + _gather(music, near) + positions(beats, events.shape[-1])
@@ -535,6 +568,12 @@ class Levare(ComposerV2):
             anchor = (draw[:, 0] * n.clamp_min(1)).long().clamp_max(count - 1)
             distance = (torch.arange(count, device=ids.device)[None] - anchor[:, None]).abs()
             segment = (distance <= n.float().sqrt().long()[:, None] // 2) & valid
+            if 'configuration_groups' in cache:
+                movement = self.levare_group.edit_region(cache['configuration_groups'], valid, anchor)
+                size = movement.sum(1, keepdim=True)
+                # Keep the random-span exercise when the line has no observed
+                # neighbours, or would consume the entire retained draft.
+                segment = torch.where((size > 1) & (size < n[:, None]), movement, segment)
             edit_mask = torch.ones((len(ids), 1), device=ids.device, dtype=torch.bool)
             removed = torch.where(edit_mask, segment, removed)
         retained = valid & ~removed
@@ -846,7 +885,17 @@ class Levare(ComposerV2):
                     layer: (layer.local_attention.memory(cache['local']),
                             layer.song_attention.memory(cache['song']) if layer.song_attention is not None else None)
                     for layer in self.decoder}
+        group_output = None
+        if (hasattr(self, 'levare_group') and 'levare_group_facts' in batch and batch.get('group_ready', True)
+                and not batch.get('levare_skip_groups')
+                and batch.get('intent_mode') not in ('off', 'learned')):
+            group_output = self.levare_group(batch, cache['levare_plan'], learn='labels' in batch)
+            cache = dict(cache, configuration_groups=group_output)
         result = super().forward(batch, audio_cache=cache)
+        if group_output is not None:
+            result.update(group_output['metrics'])
+            if not self.training:
+                result['levare_group_choices'] = group_output['choice']
         plan = cache['levare_plan']
         if 'labels' not in batch:
             return result
@@ -939,6 +988,11 @@ class Levare(ComposerV2):
                                      levare_free_phrase_mass=output['levare_free_phrase_mass'].detach(),
                                      levare_free_phrase_observed=output['levare_free_phrase_observed'].detach())
         total, metrics = super().loss(output, batch)
+        if 'levare_group_loss' in output:
+            total = total + output['levare_group_loss']
+            for name in ('levare_group_mass', 'levare_group_loss', 'levare_recognition_loss',
+                         'levare_selection_group_loss', 'levare_interaction_loss', 'levare_execution_loss'):
+                metrics[name] = output[name].detach()
         for name, strength in (('levare_audio_loss', .04), ('levare_plan_loss', .12), ('levare_writer_pair_loss', .06),
                                ('levare_selection_loss', .15),
                                ('levare_editor_loss', .08), ('levare_preference_loss', .12)):

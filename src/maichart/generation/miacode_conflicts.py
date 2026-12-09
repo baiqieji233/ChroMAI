@@ -51,13 +51,22 @@ def _analyze_exact(point_keys, tempo_keys, first, tap_on_slide_threshold_ms):
     ), beats, cells, note_texts
 
 
+@lru_cache(maxsize=16)
+def _strict_evidence(query):
+    """Reuse both the native result and any contact-isolation replay on retry."""
+    from maichart.generation.muri.strict_inner import strict_inner_findings
+    raw, _, _, _ = _analyze_exact(*query)
+    return tuple(strict_inner_findings(raw))
+
+
 def detect_native_conflicts(points, tempo_changes, first, events, config):
     threshold_ms = validate_tap_on_slide_threshold_ms(
         getattr(config, "tap_on_slide_threshold_ms", 200.0))
     kind_modes = validate_kind_modes(getattr(config, "conflict_kind_modes", None))
-    raw, beats, cells, note_texts = _analyze_exact(
+    query = (
         tuple((str(p.beat), p.note_text) for p in points),
         tuple((str(t.beat), float(t.bpm)) for t in tempo_changes), float(first), threshold_ms)
+    raw, beats, cells, note_texts = _analyze_exact(*query)
     by_beat = defaultdict(list)
     for event in events:
         by_beat[event.beat].append(event)
@@ -113,6 +122,25 @@ def detect_native_conflicts(points, tempo_changes, first, events, config):
             cohold_radius=float(getattr(config, "touch_cohold_radius", DEFAULT_COHOLD_RADIUS)),
         )
     diagnostics = [*raw.get("diagnostics", []), *touch_diagnostics]
+    inner_mode = getattr(config, "strict_inner", "off")
+    if inner_mode != "off":
+        from maichart.generation.muri.model import diagnostic
+        inner = [dict(item) for item in _strict_evidence(query)] if raw["marker_states"] else []
+        # Retain the upstream SlideTooFast diagnostic for the same marker.
+        # Report-only findings never enter the hard-conflict or ranking paths.
+        if inner_mode == "enforce":
+            for finding in inner:
+                if not finding["confirmed"]:
+                    continue
+                if finding["native_too_fast"] and (kind_modes or {}).get("SlideTooFast", "enforce") == "enforce":
+                    continue
+                slide = markers[finding["marker_key"]]
+                cause = markers[finding["cause_marker_key"]]
+                delta = finding["trace_second"] - finding["completed_second"]
+                diagnostics.append(diagnostic(
+                    "StrictInner", "Muri", slide, finding["completed_second"], cause,
+                    detail=f"其他触点在起滑前 {delta * 1000:.1f} ms 完成了整条星轨（严格内无）",
+                ))
     findings = [(d, "runtime") for d in diagnostics]
     findings += [({**ref, **ref.get("affected", {}),
                   "detail": f"MiaCode {ref['kind']} 判定区参考"}, "static") for ref in references]
@@ -216,4 +244,8 @@ def detect_native_conflicts(points, tempo_changes, first, events, config):
     # marker states remain available through analyze_maidata for investigations.
     coverage["diagnostics"] = diagnostics
     coverage["static_references"] = references
+    if inner_mode != "off":
+        confirmed = sum(f["confirmed"] for f in inner)
+        coverage["strict_inner"] = dict(mode=inner_mode, confirmed=confirmed,
+                                        uncertain=len(inner) - confirmed, findings=inner)
     return issues, coverage

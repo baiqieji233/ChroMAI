@@ -1,5 +1,6 @@
 "use strict";
 const COMPOSER_V2_FIELDS = ["audio_layers", "song_layers", "music_context", "activation_checkpointing", "epochs", "batch_size", "grad_accumulation", "cuda_memory_budget_gb", "audio_cache_gb", "lr", "lr_schedule", "precision", "cache_dir", "audio_backend", "mert_model", "validation_manifest", "prepare_device", "d_model", "layers", "nhead", "dim_feedforward", "dropout", "window_beats", "history_beats", "future_beats", "ticks_per_beat", "max_tokens", "device", "warmup_steps", "min_lr_ratio", "validation_max_batches", "checkpoint_interval_steps", "save_every", "log_interval", "seed", "max_steps", "limit_charts", "cpu_threads", "validation_source", "holdout_fraction", "refresh_events", "timing_recovery", "onset_readout", "rhythm_structure", "intensity_curve", "early_stopping_patience", "reviewed_reference_policy", "auto_quality_policy", "difficulty_source", "min_level", "max_level", "open_mdp_dir", "chartgate_dir", "batch_layout", "local_audio_block_beats", "attention_projection_packing", "decoder_flash_attention"];
+const COMPOSER_V2_RESUME_EDITABLE_FIELDS = ['batch_size','grad_accumulation','batch_layout','checkpoint_interval_steps','save_every','log_interval','max_steps','early_stopping_patience'];
 const V2_MUSICAL_CONTEXT_FIELDS = ["musical_context", "musical_context_probability"];
 const V2_JOINT_DEVELOPMENT_FIELDS = [
   "musical_relation_policy", "musical_relation_fraction", "future_configuration_policy",
@@ -7,7 +8,7 @@ const V2_JOINT_DEVELOPMENT_FIELDS = [
 ];
 const V2_PREFIX_FIELDS = ['generated_prefix_mode', 'generated_prefix_bank'];
 const V2_INHERITED_LEARNING_FIELDS = [...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_DEVELOPMENT_FIELDS,
-  ...V2_PREFIX_FIELDS, 'timing_recovery', 'slide_route_learning', 'lr_decay_end_step', 'intent_policy', 'training_window_events'];
+  ...V2_PREFIX_FIELDS, 'music_context', 'onset_readout', 'intensity_curve', 'rhythm_structure', 'timing_recovery', 'slide_route_learning', 'lr_decay_end_step', 'intent_policy', 'training_window_events'];
 COMPOSER_V2_FIELDS.push(...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_DEVELOPMENT_FIELDS, 'lr_decay_end_step', 'intent_policy', ...V2_PREFIX_FIELDS);
 COMPOSER_V2_FIELDS.push('slide_route_learning', 'hand_label_workers', 'training_window_events');
 const handPolicyNames = {contact_plan_v1:'动作预判（原版）',contact_memory_readout_v2:'预判＋手顺读出',contact_memory_v2:'预判＋手顺读出与反馈'};
@@ -40,6 +41,8 @@ function composerV2TrainingPayload(options={}) {
   for(const key of COMPOSER_V2_FIELDS) {
     if(key==='song_layers' && payload.mode!=='fresh')continue;
     const raw=valueOrDefault("#"+v2FieldId(key),"").trim();
+    if (['musical_context','musical_context_probability','timing_recovery'].includes(key)
+        && ['levare_v1','levare_v2'].includes(payload.model_family)) continue;
     if(raw && key==='intent_policy' && element('#v2TrainIntentPolicy')?.disabled)continue;
     if(raw && key==='hand_plan_policy' && element('#v2TrainHandPlanPolicy')?.disabled)continue;
     if(key==='training_window_events' && element('#v2TrainTrainingWindowEvents')?.disabled)continue;
@@ -55,7 +58,7 @@ function composerV2TrainingPayload(options={}) {
   if(payload.mode==='finetune' && payload.future_configuration_weight===0.05
       && element('#v2TrainFutureConfigurationWeight')?.dataset.touched!=='1')
     delete payload.future_configuration_weight;
-  if (payload.model_family === "levare_v1") {
+  if (["levare_v1", "levare_v2"].includes(payload.model_family)) {
     const preferences = valueOrDefault("#levarePreferencesPath", "").trim();
     if (preferences) payload.levare_preferences = preferences;
   }
@@ -144,6 +147,7 @@ function composerV2GenerationPayload(options={}) {
     exhaustion_policy:valueOrDefault('#v2GenerateExhaustionPolicy','auto'),
     forward_feasibility:element('#v2GenerateForwardFeasibility')?.disabled?'off':valueOrDefault('#v2GenerateForwardFeasibility','balanced_v1'),
     touch_reachability_policy:valueOrDefault('#v2GenerateTouchReachabilityPolicy','palm_span_v1'),
+    strict_inner:valueOrDefault('#v2GenerateStrictInner','off'),
     intercept_slide_head_tap:!!element('#v2GenerateInterceptSlideHeadTap')?.checked,
     tempo_detection:reference ? 'auto' : valueOrDefault('#v2GenerateTempoDetection','auto_local'),
     intercept_tap_on_slide:!!element('#v2GenerateInterceptTapOnSlide')?.checked,
@@ -152,7 +156,7 @@ function composerV2GenerationPayload(options={}) {
     cpu_threads:number('#v2GenerateCpuThreads',0,'CPU 计算线程',{min:0,integer:true}),
     cache_dir:valueOrDefault("#v2GenerateCacheDir","cache/chart_composer_v2"),max_events:number('#v2GenerateMaxEvents',0,'最大事件数',{min:0,integer:true}),
     condition,tempo_map:tempoMap,meter_map:valueOrDefault("#formGenerationMeterMap","").trim()?parseMeterMap("#formGenerationMeterMap"):null};
-  if (payload.model_family === "levare_v1") {
+  if (["levare_v1", "levare_v2"].includes(payload.model_family)) {
     payload.levare_review = checkedOrDefault("#v2GenerateLevareReview", true);
   } else {
     payload.self_refine = element("#v2GenerateSelfRefine")?.disabled
@@ -196,7 +200,7 @@ function composerV2GenerationPayload(options={}) {
   const legacyWindow=element('#v2GeneratePhraseSearch')?.disabled;
   const intent=element('#v2GenerateIntentMode');
   if(intent && !intent.disabled && intent.value!=='auto')payload.intent_mode=intent.value;
-  if(currentGenerationFamily()==='levare_v1' && payload.intent_mode!=='off') {
+  if(['levare_v1','levare_v2'].includes(currentGenerationFamily()) && payload.intent_mode!=='off') {
     for (const [key, selector, label, limits] of [
       ['intent_temperature', '#v2GenerateIntentTemperature', '编排温度', {min:0,max:2}],
       ['intent_top_p', '#v2GenerateIntentTopP', '编排 Top-p', {min:0,max:1,exclusiveMin:true}],
@@ -372,7 +376,10 @@ function composerV2CompletionMessage(task) {
   const referenceNote=references && Number.isFinite(Number(references.context_refreshes))
     ?`，对齐参考 ${references.refreshes_with_reference}/${references.context_refreshes} 次${references.mean_reference_score!=null?`（平均可信度 ${Number(references.mean_reference_score).toFixed(2)}）`:''}`:'';
   const gapNote=report.music_gap_recovery?`，长空白重采 ${report.music_gap_recovery.count} 次`:'';
-  const base=(count>0?`${label} 生成完成（放行 ${count} 个冲突事件）`:`${label} 生成完成`)+referenceNote+gapNote;
+  const strict = report.strict_inner;
+  const strictNote = strict?.status === "failed" ? "，严格内无检查未完成"
+    : strict?.mode && strict.mode !== "off" ? `，严格内无确认 ${strict.confirmed} 处，待核对 ${strict.uncertain} 处` : "";
+  const base=(count>0?`${label} 生成完成（放行 ${count} 个冲突事件）`:`${label} 生成完成`)+referenceNote+gapNote+strictNote;
   if(timing?.automatic_tempo_map_applied) {
     const map=timing.effective_tempo_map||[];
     const source=timing.tempo_source==='audio_local_ratio'?'，局部检测':'';
@@ -539,7 +546,25 @@ async function initializeV2Chartgate() {
   }
 }
 
-function applyComposerV2Inspection(data, {preserveEditableBatch=false}={}) {
+function clearV2ResumeEdits() {
+  for (const key of COMPOSER_V2_RESUME_EDITABLE_FIELDS) {
+    const field = element("#" + v2FieldId(key));
+    if (field) delete field.dataset.resumeEdited;
+  }
+}
+
+function composerV2ResumeWorkError(data, epochs, limit) {
+  if (!data?.valid) return "";
+  if (data.epoch >= epochs) return `已完成总目标 ${epochs} 轮。请改用新目录微调。`;
+  const attempts = data.update_attempts ?? data.optimizer_steps;
+  if (limit > 0 && attempts >= limit) {
+    const advice = data.training_contract?.generated_prefix_experiment ? "请提高上限。" : "请提高上限或填 0 解除限制。";
+    return `检查点已累计尝试 ${attempts} 次更新。${advice}`;
+  }
+  return "";
+}
+
+function applyComposerV2Inspection(data) {
   if(!data?.valid)return;
   const saved={...(data.args||{}),...(data.model_config||{})};
   saved.batch_layout ??= 'auto';
@@ -572,6 +597,7 @@ function applyComposerV2Inspection(data, {preserveEditableBatch=false}={}) {
     audioLayers.value = String(saved.audio_layers);
   }
   if(currentTrainingMode()==='resume') {
+    saved.epochs = data.training_contract?.epochs ?? saved.epochs;
     const difficulty=data.training_contract?.difficulty_selection;
     saved.difficulty_source=difficulty?.source??'declared';
     saved.min_level=difficulty?.min_level??12;
@@ -598,9 +624,9 @@ function applyComposerV2Inspection(data, {preserveEditableBatch=false}={}) {
   for(const key of COMPOSER_V2_FIELDS) {
     if(key==='song_layers')continue;
     if (['cuda_memory_budget_gb', 'audio_cache_gb', 'activation_checkpointing', 'attention_projection_packing', 'decoder_flash_attention'].includes(key)) continue;
-    if (preserveEditableBatch && ['batch_size','grad_accumulation','batch_layout'].includes(key)
-        && element("#"+v2FieldId(key))?.dataset.batchEdited==='1') continue;
     const node=element("#"+v2FieldId(key));
+    if (currentTrainingMode() === 'resume' && COMPOSER_V2_RESUME_EDITABLE_FIELDS.includes(key)
+        && node?.dataset.resumeEdited === '1') continue;
     if(node && currentTrainingMode()==='resume' && V2_INHERITED_LEARNING_FIELDS.includes(key))
       node.dataset.beforeResumeMusicalContext ??= node.value;
     if(node && Object.prototype.hasOwnProperty.call(saved,key) && (currentTrainingMode()==="resume" || ["d_model","layers","nhead","dim_feedforward","dropout","window_beats","history_beats","future_beats","ticks_per_beat","max_tokens","audio_backend","mert_model","refresh_events"].includes(key)))node.value=saved[key]==null?'':String(saved[key]);
@@ -1068,9 +1094,15 @@ function composerV2TrainingView(task) {
   const amount=target>0?Math.max(0,Math.min(1,done/target)):0;
   const epoch=Math.max(finished,activeEpoch);
   const preparing=stage==='preparation' || (!metrics && !complete && !epochStart && !position);
-  const phaseNames={queued:'等待启动',preparation:'准备谱面与音频',epoch_start:'训练中',training:'训练中',validation:'验证中',checkpoint_validation:'固定验证完成',checkpoint:'保存检查点',epoch_complete:'本轮完成',failed:'运行失败',nonfinite_update_skipped:'已跳过非有限更新'};
-  let status=phaseNames[stage]||'准备训练';
-  if (preparing && prepared.total) {
+  const phaseNames={hand_label_cache_start:'准备手顺标注',hand_label_cache_build:'建立手顺缓存',hand_label_cache_ready:'手顺缓存已准备',
+    levare_group_reader_ready:'配置组读谱初始化完成',model_migration:'已迁移模型权重',
+    levare_free_phrases_ready:'整段写法已就绪',queued:'等待启动',preparation:'准备谱面与音频',epoch_start:'训练中',training:'训练中',validation:'验证中',checkpoint_validation:'固定验证完成',checkpoint:'保存检查点',epoch_complete:'本轮完成',failed:'运行失败',nonfinite_update_skipped:'已跳过非有限更新'};
+  const terminalName = {completed:'本次任务已结束',cancelled:'任务已中断',failed:'任务失败',archived:'历史记录'}[task.status];
+  const handStage = stage.startsWith('hand_label_cache_');
+  let status = terminalName || phaseNames[stage] || '准备训练';
+  if (!terminalName && handStage && runtime.total)
+    status += ` · ${runtime.completed ?? 0}/${runtime.total}（复用 ${runtime.hits ?? 0}，新建 ${runtime.built ?? 0}）`;
+  if (!terminalName && !handStage && preparing && prepared.total) {
     const label = {charts:'检查谱面源', vocabulary:'建立词表与事件索引', audio:'音频'}[prepared.stage] || '音频';
     status += ` · ${label} ${prepared.completed ?? 0}/${prepared.total}（准备阶段）`;
     if (prepared.stage === 'audio' && prepared.cache_builds !== undefined) {
@@ -1080,20 +1112,22 @@ function composerV2TrainingView(task) {
   if(epoch>0)status+=` · 第 ${epoch}/${target||'?'} 轮`;
   if(activeMetrics && activeEpoch>finished && total>0)status+=` · 本轮 batch ${batch}/${total}（${(fraction*100).toFixed(1)}%）`;
   if(target>0 && !preparing)status+=` · 总计划 ${(amount*100).toFixed(1)}%`;
-  if(['completed','cancelled','failed'].includes(task.status))status=`${({completed:'本次任务已结束',cancelled:'任务已中断',failed:'任务失败'})[task.status]} · ${status}${task.status==='completed' && amount<1?'；原定轮数尚未全部跑完':''}`;
+  if (task.status === 'completed' && target > 0 && amount < 1) status += ' · 原定轮数尚未全部跑完';
   const show=(value,digits=4)=>value===null||value===undefined?'未记录':Number(value).toFixed(digits);
   const n=(object,key)=>trainingMetricNumber(object,key);
   const latestEpoch=complete?`第 ${complete.epoch} 轮`:'尚无完整轮次';
   const trainEpoch=n(complete,'epoch_train_loss') ?? (complete?.validation_loss==null?n(complete,'loss'):null);
   const settings=result.effective_settings||{},config=runtime.model_config||{};
+  const modelFamily = result.model_family || runtime.family || config.family || settings.model_family;
+  const levare = ["levare_v1", "levare_v2"].includes(modelFamily);
   const autoQualitySources=settings.auto_quality_scope?.mode==='selected'
     ? formatV2AutoQualityScope(settings.auto_quality_scope,new Map(datasetWorkspaceState.items.map(item=>[item.manifest,item.name])))
     : '';
   const duration=value=>{if(value==null||!Number.isFinite(value))return '正在估算';const sec=Math.max(0,Math.ceil(value)),minutes=Math.ceil(sec/60);return sec>=3600?`${Math.floor(minutes/60)} 小时 ${minutes%60} 分钟`:sec>=60?`${minutes} 分钟`:`${sec} 秒`;};
-  const preparationEta=n(prepared,'eta_sec')??(prepared.completed>=3&&prepared.total>prepared.completed&&prepared.elapsed_sec>=3?
+  const preparationEta=handStage ? null : n(prepared,'eta_sec')??(prepared.completed>=3&&prepared.total>prepared.completed&&prepared.elapsed_sec>=3?
     prepared.elapsed_sec*(prepared.total-prepared.completed)/prepared.completed:null);
   const mean=values=>values.length?values.reduce((a,b)=>a+b,0)/values.length:null;
-  const terminal=['completed','cancelled','failed','archived'].includes(task.status);
+  const terminal=Boolean(terminalName);
   let batchSeconds=null,epochEta=null,taskEta=null;
   const processed=n(activeMetrics,'epoch_processed_batches'),elapsed=n(activeMetrics,'epoch_elapsed_sec');
   if(processed>=3&&elapsed>0)batchSeconds=elapsed/processed;
@@ -1148,9 +1182,9 @@ function composerV2TrainingView(task) {
       ['实际验证覆盖',coverage?`${coverage.selected_windows}/${coverage.total_windows} 片段 · ${coverage.selected_audio}/${coverage.total_audio} 首音频${coverage.vocabulary_excluded_chart_records?` · ${coverage.vocabulary_excluded_chart_records} 张超出模型词表`:''}`:'旧进程未记录'],
       ['验证抽查方式',coverage?.policy==='audio_balanced_spread_v1'?'歌曲均衡、曲内分散':coverage?.policy==='manifest_prefix_v1'?'旧版清单前缀':'以训练日志为准']]],
     ['训练进度',[
-      ['本轮预计剩余',preparing?'准备数据中':epochEtaText],
-      ['整个任务预计剩余',preparing?'准备完成后估算':taskEtaText],
-      ['准备阶段预计剩余',preparing?duration(preparationEta):'已完成'],
+      ['本轮预计剩余',preparing&&!terminal?'准备数据中':epochEtaText],
+      ['整个任务预计剩余',preparing&&!terminal?'准备完成后估算':taskEtaText],
+      ['准备阶段预计剩余',preparing?(terminal?'任务已结束':duration(preparationEta)):'已完成'],
       ['计划轮数 / 已完成轮数',`${target??'未知'} / ${finished}`],
       ['参数更新步',show(stepRecords.length?Math.max(...stepRecords):null,0)],
       ['当前学习率',n(metrics,'lr')===null?'未记录':Number(metrics.lr).toExponential(3)],
@@ -1178,7 +1212,7 @@ function composerV2TrainingView(task) {
         ? `已启用 · 乐句强化上限 ${show(n(runtime,'musical_relation_fraction')*100,1)}%`
         : runtime.musical_relation_policy==='off' ? '关闭' : '未记录'],
       ['盘面走势学习',({disk_geometry_v1:'Slide 轨迹与前文走势',slide_geometry_v1:'仅 Slide 轨迹'})[runtime.spatial_policy ?? config.spatial_policy] || '关闭'],
-      ['编排构思学习',task.result?.model_family==='levare_v1'?'已集成':(runtime.intent_policy ?? config.intent_policy ?? settings.intent_policy)==='phrase_intent_v1'?'已启用（实验）':'关闭'],
+      ['编排构思学习',levare?(modelFamily==='levare_v2'?'全曲构思与配置组':'全曲构思'):(runtime.intent_policy ?? config.intent_policy ?? settings.intent_policy)==='phrase_intent_v1'?'已启用（实验）':'关闭'],
       ['下一组动作预判',handPolicyNames[runtime.hand_plan_policy ?? config.hand_plan_policy ?? settings.hand_plan_policy] || '关闭'],
       ['局部写法学习',runtime.future_configuration_policy==='audio_writing_v4'
         ? `乐句衔接与留白 · 学习权重 ${show(n(runtime,'future_configuration_weight'))}`
@@ -1195,12 +1229,12 @@ function composerV2TrainingView(task) {
       ['音频特征',runtime.audio_backend||'未记录']]],
     ['吞吐与计时（本次运行累计）',[
       ['token / 秒',show(n(metrics,'tokens_per_sec'),1)],['片段 / 秒',show(n(metrics,'samples_per_sec'),1)],
-      ['已运行 / 秒',show(n(metrics,'elapsed_sec'),1)],['等待数据 / 秒',show(n(metrics,'data_sec'),1)],
+      ['训练用时（累计秒）',show(n(metrics,'elapsed_sec'),1)],['等数据（累计秒）',show(n(metrics,'data_sec'),1)],
       ['训练计算与等待（累计秒）',show(n(metrics,'compute_sec'),1)],
       ['音频特征映射打开次数',show(n(metrics?.audio_banks,'bank_opens'),0)],
       ['保留音频映射（份 / GiB）',n(metrics?.audio_banks,'mapped_bytes')===null?'未记录':`${metrics.audio_banks.open_banks} / ${(metrics.audio_banks.mapped_bytes/1024**3).toFixed(2)}`],
       ['峰值张量显存 / GiB',n(metrics,'gpu_peak_bytes')===null?'未记录':(metrics.gpu_peak_bytes/1024**3).toFixed(2)]]]];
-  if (runtime.family === "levare_v1" || config.family === "levare_v1" || settings.model_family === "levare_v1") {
+  if (levare) {
     const peak = metrics?.levare_peak_batch;
     if (metrics?.gpu_reserved_bytes != null) {
       const rows = cards[cards.length - 1][1];
@@ -1209,6 +1243,45 @@ function composerV2TrainingView(task) {
       if (peak) rows.push(['出现张量峰值的批次',
         `第 ${peak.epoch} 轮，第 ${peak.batch} 批 · ${peak.tokens} token · ${peak.edit ? '含补写练习' : peak.writer_pairs ? '含构思对照' : '常规写谱'}${peak.preference_pairs ? ' · 含真人 A/B' : ''}${peak.gru_capture ? ' · 录制 GPU 指令' : ''}`]);
     }
+  }
+  const labels = result.composer_v2_hand_labels?.train;
+  if (labels) {
+    cards.push(["手顺标注", [
+      ["选中谱面（去重后）", show(n(labels, "unique_selected"), 0)],
+      ["已有缓存 / 本次新建", `${labels.hits} / ${labels.built}`],
+      ["没有可用手顺的谱面", show(n(labels, "no_labels"), 0)],
+    ]]);
+  }
+  const groupMetrics = metrics?.levare_losses;
+  const reader = result.levare_group_reader;
+  if (modelFamily === "levare_v2" && reader?.cache) {
+    cards.push(["配置组读谱初始化", [
+      ["参与初始化的落音组", show(n(reader, "events"), 0)],
+      ["抽样谱面 / 复用缓存", `${reader.cache.sampled} / ${reader.cache.cache_hits}`],
+      ["全库配置组缓存估算（MiB）", show(reader.cache.estimated_bytes / 1048576, 2)],
+      ["初始化耗时（秒）", show(n(reader, "seconds"), 2)],
+    ]]);
+  }
+  if (modelFamily === "levare_v2" && groupMetrics) {
+    const groupValidation = [complete, checkpointValidation].filter(row => Array.isArray(row?.validation_group_choices))
+      .sort((a,b) => Number(b.optimizer_steps || 0) - Number(a.optimizer_steps || 0))[0] || complete;
+    const choices = groupValidation?.validation_group_choices;
+    cards.push(["配置组学习（本次训练均值）", [
+      ["含有效配置组的更新步数（累计）", show(n(metrics, "levare_group_updates"), 0)],
+      ["配置组当前学习率", show(n(metrics, "levare_group_lr"), 8)],
+      ["有效监督权重", show(n(groupMetrics, "levare_group_mass"), 1)],
+      ["配置组总损失", show(n(groupMetrics, "levare_group_loss"))],
+      ["动作辨认损失", show(n(groupMetrics, "levare_recognition_loss"))],
+      ["写法选择损失", show(n(groupMetrics, "levare_selection_group_loss"))],
+      ["动作关系损失", show(n(groupMetrics, "levare_interaction_loss"))],
+      ["写法执行损失", show(n(groupMetrics, "levare_execution_loss"))],
+      ["验证配置组损失", show(n(groupValidation, "validation_levare_group_loss"))],
+      ["验证有效监督权重", show(n(groupValidation, "validation_levare_group_mass"), 1)],
+      ["遮挡动作标签后辨认相符 / 可核对", groupValidation?.validation_group_examples > 0
+        ? `${groupValidation.validation_group_hits} / ${groupValidation.validation_group_examples}` : "暂无样本"],
+      ["验证时各候选位首选次数（不采样）", choices?.some(count => count > 0)
+        ? choices.join(" / ") : "暂无样本"],
+    ]]);
   }
   const recent = metrics?.recent_training_timing;
   if (recent?.batches > 0) {
@@ -1960,7 +2033,7 @@ let restoredSettingNotice = "";
 // panel must never endanger a training configuration the user settled on.
 const GENERATION_PARAM_FIELDS = [
   "v2GenerateLevareReview", "v2GenerateConfigurationRecovery", "v2RadarStyleGuidance", "v2GenerateEosSuppression", "v2GenerateRecoverMusicGaps", "v2GenerateIntentMode",
-  "v2GenerateIntentTemperature", "v2GenerateIntentTopP",
+  "v2GenerateIntentTemperature", "v2GenerateIntentTopP", "v2GenerateStrictInner",
   "v2EvalManifest", "v2EvalLimitCharts", "v2EvalMaxBatches", "v2EvalTimingRollouts", "v2EvalCpuThreads", "v2EvalWindowSampling", "v2EvalCheckTrainingOverlap", "v2EvalWritingProbe", "v2EvalBatchManifest", "v2AuditInput",
   "v2GenerateReuseCandidatePhrase",
   "v2GenerateRecordCandidateProbabilities", "v2GenerateTemperature", "v2GenerateTopP", "v2GenerateActionTemperature", "v2GenerateActionTopP", "v2GenerateOnsetStrength", "v2GenerateReferenceStrength", "v2GenerateRecentConfigurationStrength", "v2GenerateInterceptTapOnSlide", "v2GenerateTapOnSlideThresholdMs", "v2GenerateInterceptSlideHeadTap", "v2GenerateForwardFeasibility", "v2GenerateForwardTapOnSlideMs", "v2GenerateTouchReachabilityPolicy", "v2GenerateTouchCoholdRadius", "v2GenerateSelfRefine", "v2GenerateCandidates", "v2GenerateCount", "v2GenerateParallel", "v2GenerateWindowRetries", "v2GenerateDevice", "v2GenerateMaxEvents", "v2GenerateRollbackWindows", "v2GenerateExhaustionPolicy", "v2GenerateCpuThreads", "v2GenerateAutoFirst", "v2GenerateTempoDetection", "v2GeneratePhraseSearch", "v2GeneratePhraseBeats", "v2GeneratePhraseCommitBeats", "v2GeneratePhraseRankPolicy", "v2GenerateTempoOctavePolicy", "v2GenerateDownbeatAlignment",
@@ -2173,8 +2246,9 @@ function settingsFields() {
 }
 
 function collectSettings() {
-  const values = {};
+  const values = {__learningEdits: []};
   settingsFields().forEach((target) => {
+    if (target.dataset.learningEdited === "1") values.__learningEdits.push(target.id);
     const editable = target.dataset.beforeResumeDifficulty ?? target.dataset.beforeResumeMusicalContext
       ?? target.dataset.beforeCheckpointSongLayers;
     values[target.id] = target.type === "checkbox"
@@ -2204,6 +2278,8 @@ function collectSettings() {
   values.__composerV2PhraseMusicDefaults = 1;
   values.__composerV2LocalTempoDefault = 1;
   values.__composerV2AuditDefaults = 1;
+  values.__levareLearningDefaults = 2;
+
   if (typeof audioMetadataState !== "undefined") values.__audioMetadata = { ...audioMetadataState };
   const legacyChartLevel = element("#chartLevel")?.dataset.legacyChartLevel;
   if (legacyChartLevel !== undefined) values.chartLevel = legacyChartLevel;
@@ -2259,6 +2335,39 @@ function migrateEventSetLearningDefaults(values) {
   }
   values.__eventSetLearningDefaults = 2;
   return true;
+}
+
+const recommendedLearning = {
+  v2TrainMusicContext: "auto", v2TrainRhythmStructure: "auto", v2TrainOnsetReadout: "auto",
+  v2TrainIntensityCurve: "auto", v2TrainSlideRouteLearning: "auto",
+  v2TrainFutureConfigurationPolicy: "auto", v2TrainFutureConfigurationWeight: "0.05",
+  v2TrainMusicalContext: "auto", v2TrainMusicalContextProbability: "0.25",
+  v2TrainMusicalRelationPolicy: "auto", v2TrainMusicalRelationFraction: "0.3",
+  v2TrainSpatialPolicy: "auto", v2TrainHandPlanPolicy: "auto", v2TrainIntentPolicy: "auto",
+  v2TrainTimingRecovery: "auto", v2TrainFinetuneScope: "auto", v2TrainGeneratedPrefixMode: "off",
+};
+
+function restoreRecommendedLearning() {
+  if (currentTrainingMode() === "resume") return;
+  const family = element("#modelFamily");
+  if (currentTrainingMode() === "fresh" && family.value !== "levare_v2") {
+    family.value = "levare_v2";
+    family.dispatchEvent(new Event("change", { bubbles: true }));
+    delete family.dataset.learningEdited;
+  }
+  for (const [id, value] of Object.entries(recommendedLearning)) {
+    const field = element("#" + id);
+    if (!field) continue;
+    field.value = value;
+    delete field.dataset.learningEdited;
+    delete field.dataset.touched;
+  }
+  updateTrainingControls();
+  invalidateTrainingSourcePreview(false);
+  element("#v2TrainPresetStatus").textContent =
+    `已恢复 ${composerFamilyLabel(currentModelFamily())} 的推荐学习设置。素材、模型尺寸和训练计划沿用当前值。`;
+  window.MaichartWorkflow?.refresh();
+  saveSettings();
 }
 
 function migrateComposerV2ReleaseDefaults(values) {
@@ -2320,7 +2429,23 @@ function restoreSettings() {
   }
   if(typeof migrateComposerV2ReleaseDefaults==="function" && migrateComposerV2ReleaseDefaults(values)) {
     try { localStorage.setItem(settingsStorageKey,JSON.stringify(saved)); } catch (_) {}
-    restoredSettingNotice='Composer v2 已更新默认：先定节奏，再比较配置；提前试写4拍，每次保留前2拍。新训练采用4层音频编码及全曲音乐上下文，续训沿用检查点设置。';
+    restoredSettingNotice='已更新写谱推荐设置。生成时使用当前检查点支持的写法，续训沿用已有训练设置。';
+  }
+  if (values.__levareLearningDefaults !== 2) {
+    // An old untouched fresh form used Composer v2 and its standard directory.
+    // A custom directory or a selected source checkpoint may belong to an active run.
+    if ((values.trainingMode || "fresh") === "fresh" && values.modelFamily === "chart_composer_v2"
+        && values.checkpointDir === "checkpoints/chart_composer_v2" && !values.trainingCheckpointPath
+        && !values.__learningEdits?.includes("modelFamily")
+        && Object.entries(recommendedLearning).every(([id, recommended]) =>
+          values[id] == null || values[id] === recommended || (recommended === "0.3" && values[id] === "0.30"))) {
+      values.modelFamily = "levare_v2";
+      values.checkpointDir = "checkpoints/levare_v2";
+      const notice = element("#v2TrainPresetStatus");
+      if (notice) notice.textContent = "新训练默认使用 Levare v2。可从模型族下拉框切换回原版本。";
+    }
+    values.__levareLearningDefaults = 2;
+    try { localStorage.setItem(settingsStorageKey, JSON.stringify(saved)); } catch (_) {}
   }
   if (values.__composerV2LocalTempoDefault !== 1) {
     if (values.v2GenerateTempoDetection === 'auto') values.v2GenerateTempoDetection = 'auto_local';
@@ -2363,6 +2488,8 @@ function restoreSettings() {
   settingsFields().forEach((target) => {
     if (!Object.prototype.hasOwnProperty.call(values, target.id)) return;
     const value = values[target.id];
+    if (Array.isArray(values.__learningEdits) && values.__learningEdits.includes(target.id))
+      target.dataset.learningEdited = "1";
     if (target.type === "checkbox") target.checked = value === true;
     else if (value !== undefined && value !== null) target.value = String(value);
     restored += 1;
@@ -2764,15 +2891,15 @@ function currentTrainingMode() {
 }
 
 function usesComposerV2Controls(family) {
-  return family === "chart_composer_v2" || family === "levare_v1";
+  return ["chart_composer_v2", "levare_v1", "levare_v2"].includes(family);
 }
 
 function composerFamilyLabel(family) {
-  return family === "levare_v1" ? "Levare v1" : "Composer v2";
+  return ({levare_v1:"Levare v1", levare_v2:"Levare v2"})[family] || "Composer v2";
 }
 
 function currentModelFamily() {
-  return valueOrDefault("#modelFamily", "chart_composer_v2");
+  return valueOrDefault("#modelFamily", "levare_v2");
 }
 
 function updateTrainingModelChoices() {
@@ -2784,7 +2911,7 @@ function updateTrainingModelChoices() {
     if (!otherFamilies) family.append(options.content.cloneNode(true));
   } else if (otherFamilies) {
     const previousFamily = family.value;
-    if (!usesComposerV2Controls(previousFamily)) family.value = "chart_composer_v2";
+    if (!usesComposerV2Controls(previousFamily)) family.value = "levare_v2";
     otherFamilies.remove();
     if (family.value !== previousFamily) family.dispatchEvent(new Event("change", { bubbles: true }));
   }
@@ -2866,7 +2993,8 @@ function updateV2BatchControls() {
 function familyFieldVisible(declared, current) {
   return String(declared).split(/\s+/).filter(Boolean).some((name) => (
     name === current || (name === "event_v1" && current === "event_ctx_v1")
-    || (name === "chart_composer_v2" && current === "levare_v1")
+    || (name === "chart_composer_v2" && ["levare_v1", "levare_v2"].includes(current))
+    || (name === "levare_v1" && current === "levare_v2")
   ));
 }
 
@@ -3054,7 +3182,7 @@ function updateFamilyFields() {
   // Start with the newest route. Inspection can disable unsupported old
   // capabilities, but never removes their controls from the v2 workbench.
   for(const field of document.querySelectorAll('[data-v2-probability-audit]'))field.hidden=!v2Generation;
-  const levare = currentGenerationFamily() === "levare_v1";
+  const levare = ["levare_v1", "levare_v2"].includes(currentGenerationFamily());
   const review = element("#v2GenerateLevareReview");
   if (review) review.disabled = !levare;
   const refinedPresetHelp = element('[data-v2-gen-preset="refined"] span');
@@ -3081,10 +3209,17 @@ function updateFamilyFields() {
     const select=intentField.querySelector('select');
     select.disabled=!intentEnabled;
     const learned=select.querySelector('[value="learned"]');
-    learned.hidden=!levare;
-    learned.disabled=!levare || (checked && !generationInspection.data?.generation_capabilities?.levare_phrase_codes);
+    const groupFamily = currentGenerationFamily() === "levare_v2";
+    const autoOption = select.querySelector('[value="auto"]');
+    if (autoOption) autoOption.textContent = groupFamily ? "自动（配置组）" : "原有构思（默认）";
+    learned.hidden=currentGenerationFamily() !== "levare_v1";
+    learned.disabled=learned.hidden || (checked && !generationInspection.data?.generation_capabilities?.levare_phrase_codes);
     if(learned.disabled && select.value==='learned')select.value='auto';
-    element('#v2GenerateIntentHelp').textContent=levare
+    element('#v2GenerateIntentHelp').textContent=groupFamily
+      ? checked && !generationInspection.data?.generation_capabilities?.configuration_groups
+        ? '当前权重尚未记录有效的配置组学习，自动模式按检查点可用能力运行。'
+        : '自动模式根据音乐和已写动作选择配置组，关闭构思可用于对照。'
+      : levare
       ? (learned.disabled
         ? '当前检查点支持原有构思。完成「学整段写法」和「听歌选写法」两步微调后，就能选「加用新构思」。'
         : '「原有构思」会按音乐挑写法。「加用新构思」还会考虑从人写谱面里学到的整段写法，挑到合适的才会用。')
@@ -3185,16 +3320,16 @@ function updateFamilyFields() {
   const trainingLabel = composerFamilyLabel(family);
   const generationLabel = composerFamilyLabel(currentGenerationFamily());
   const trainingHeading = element("#composerV2TrainingControls h3");
-  if (trainingHeading) trainingHeading.textContent = family === "levare_v1"
-    ? `${trainingLabel} 连续事件训练` : "Composer v2 连续事件训练（主推路线）";
+  if (trainingHeading) trainingHeading.textContent = family === "levare_v2"
+    ? "Levare v2 配置组训练" : `${trainingLabel} 连续事件训练`;
   const trainingBadge = element("#composerV2TrainingControls .workflow-group-heading .step");
   if (trainingBadge) trainingBadge.textContent = trainingLabel.toUpperCase();
   const generationHeading = element("#composerV2GenerationControls h3");
   if (generationHeading) generationHeading.textContent = `${generationLabel} 生成`;
   const dirHelp = element("#checkpointDirHelp");
   if (dirHelp) {
-    dirHelp.textContent = family === "levare_v1"
-      ? "levare_v1_last.pt / levare_v1_best.pt / levare_v1_inference.pt"
+    dirHelp.textContent = ["levare_v1", "levare_v2"].includes(family)
+      ? `${family}_last.pt / ${family}_best.pt / ${family}_inference.pt`
       : usesComposerV2Controls(family)
       ? "composer_v2_last.pt / composer_v2_best.pt / composer_v2_inference.pt；与其他模型族分开保存。"
       : family === "chart_stream_v1"
@@ -3215,7 +3350,7 @@ function updateFamilyFields() {
   }
   const preprocessHelp = element("#preprocessFamilyStatus");
   if (preprocessHelp) preprocessHelp.textContent = usesComposerV2Controls(family)
-    ? "Composer v2 读取训练来源中的音频和谱面；MERT 特征存放在独立缓存中，不复用 v1 模型和训练状态。请先准备 manifest，再开始训练。"
+    ? `${trainingLabel} 使用已选训练清单中的音频和谱面，重复训练时复用匹配的特征缓存。`
     : family === "chart_stream_v1"
     ? "chart_stream_v1 复用 event source manifest 和有理音频缓存，但训练目标是整曲连续事件流；不生成分段 EOS 或 fixed-frame labels。"
     : family === "chart_composer_v1"
@@ -4423,6 +4558,8 @@ function updateTrainingModeHelp(mode = currentTrainingMode()) {
           : "严格从断点继续：需要与当前数据合同、模型族完全一致的 checkpoint。"
         : "已有模型加强训练：加载权重并新建优化器，可用小型精选集。允许迁移池化/过滤策略、上下文 token 上限和质量采样；模型族、词表、前置拍数与规划器保持兼容。";
   }
+  if (modeHelp && mode === "finetune" && element("#modelFamily")?.value === "levare_v2")
+    modeHelp.textContent = "从 Levare v1 升级或微调 Levare v2 时，选择已有权重和新的输出目录。";
   const epochsHelp = element("#epochsHelp");
   if (epochsHelp) {
     epochsHelp.textContent = mode === "fresh"
@@ -4512,14 +4649,18 @@ function updateTrainingControls() {
         node.value=node.dataset.beforeResumeMusicalContext;
         delete node.dataset.beforeResumeMusicalContext;
       }
-      const resourceBudget = ['cuda_memory_budget_gb','audio_cache_gb','save_every','early_stopping_patience','activation_checkpointing','batch_size','grad_accumulation','batch_layout','attention_projection_packing','decoder_flash_attention','hand_label_workers'].includes(key);
-      node.disabled=(v2Resume && !resourceBudget) || (usesComposerV2Controls(currentModelFamily()) && currentTrainingMode()==='finetune' && v2Fixed.has(key));
+      const resumeEditable=COMPOSER_V2_RESUME_EDITABLE_FIELDS.includes(key);
+      const resourceBudget = ['cuda_memory_budget_gb','audio_cache_gb','activation_checkpointing','attention_projection_packing','decoder_flash_attention','hand_label_workers'].includes(key);
+      node.disabled=(v2Resume && !resourceBudget && !resumeEditable) || (usesComposerV2Controls(currentModelFamily()) && currentTrainingMode()==='finetune' && v2Fixed.has(key));
       node.title=node.disabled?'继承 checkpoint 的固定设置；模型合同变化需要从头训练。':'';
       if(v2Resume && V2_INHERITED_LEARNING_FIELDS.includes(key))
         node.title='断点续训沿用检查点。更改此项请在新目录微调。';
     }
   }
-  const levare = currentModelFamily() === "levare_v1";
+  const levare = ["levare_v1", "levare_v2"].includes(currentModelFamily());
+  const groupFamily = currentModelFamily() === "levare_v2";
+  const restoreLearning = element('#v2RestoreLearning');
+  if (restoreLearning) restoreLearning.disabled = v2Resume;
   const targetEvents = element('#v2TrainTrainingWindowEvents');
   const inspection = checkpointInspection.key === currentCheckpointKey() ? checkpointInspection.data : null;
   if (targetEvents && currentTrainingMode() !== 'fresh' && inspection?.valid
@@ -4533,21 +4674,42 @@ function updateTrainingControls() {
     auxiliaryMemory.hidden = auxiliaryMemory.disabled = !levare;
     if (!levare && memoryPolicy.value === 'auxiliary') memoryPolicy.value = 'auto';
   }
-  for (const [id, levareLabel] of [
-    ["v2TrainFutureConfigurationPolicy", "自动（新训练用乐句衔接与留白，已有模型沿用检查点）"],
-    ["v2TrainSpatialPolicy", "自动（新训练学习盘面走势，已有模型沿用检查点）"],
-    ["v2TrainHandPlanPolicy", "自动（新训练使用动作预判与手顺反馈，已有模型沿用检查点）"],
+  const upgraded = groupFamily && (currentTrainingMode() === "fresh"
+    || (currentTrainingMode() === "finetune" && ["auto", "all"].includes(valueOrDefault("#v2TrainFinetuneScope", "auto"))));
+  for (const [id, levareLabel, groupLabel] of [
+    ["v2TrainFutureConfigurationPolicy", "自动（新训练用乐句衔接与留白，已有模型沿用检查点）", "自动（乐句衔接与留白）"],
+    ["v2TrainSpatialPolicy", "自动（新训练学习盘面走势，已有模型沿用检查点）", "自动（Slide 轨迹与前文走势）"],
+    ["v2TrainHandPlanPolicy", "自动（新训练使用动作预判与手顺反馈，已有模型沿用检查点）", "自动（动作预判与手顺反馈）"],
+    ["v2TrainIntensityCurve", null, "自动（强化曲线学习）"],
+    ["v2TrainSlideRouteLearning", null, "自动（星轨种类与远近）"],
+    ["v2TrainFinetuneScope", "自动（全部参数）", "自动（全部参数）"],
   ]) {
     const option = element("#" + id)?.querySelector('option[value="auto"]');
     if (option) {
       option.dataset.composerLabel ??= option.textContent;
-      option.textContent = levare ? levareLabel : option.dataset.composerLabel;
+      option.textContent = v2Resume ? "自动（继承检查点）" : upgraded ? groupLabel
+        : levare && levareLabel ? levareLabel : option.dataset.composerLabel;
     }
   }
   const intentLabel = element("#composerV2TrainIntentField");
   if (intentLabel) intentLabel.hidden = levare;
   const intentNote = element("#levareTrainIntentNote");
-  if (intentNote) intentNote.hidden = !levare;
+  if (intentNote) {
+    intentNote.hidden = !levare;
+    intentNote.textContent = groupFamily
+      ? "Levare v2 集成全曲构思和配置组学习。模型会结合节奏、键位和星轨关系，学习一组动作怎样延续或变化。"
+      : "Levare v1 会从音乐和谱面学习全曲构思。";
+  }
+  for (const id of ["MusicalContext", "MusicalContextProbability", "TimingRecovery"]) {
+    const node = element("#v2Train" + id);
+    const field = node?.closest?.("label");
+    if (field) field.hidden = levare;
+    if (node && levare) node.disabled = true;
+  }
+  for (const id of ["WindowBeats", "HistoryBeats", "FutureBeats"]) {
+    const field = element("#v2Train" + id)?.closest?.("label");
+    if (field) field.hidden = levare;
+  }
   const preferencesHelp = element("#levarePreferencesHelp");
   if (preferencesHelp) preferencesHelp.textContent = v2Resume
     ? "留空会沿用检查点记录的对照文件。迁移路径时请选择同一份内容。"
@@ -4580,17 +4742,24 @@ function updateTrainingControls() {
   const scope=element('#v2TrainFinetuneScope');
   if (scope) {
     scope.disabled = currentTrainingMode() !== 'finetune';
+    const upgrade = groupFamily && currentTrainingMode() === 'finetune' && inspection?.target_family === 'levare_v2';
+    for (const option of scope.querySelectorAll('option[value="music_reading"], option[value="levare_selection"]')) {
+      option.disabled = upgrade;
+      if (upgrade && scope.value === option.value) scope.value = 'auto';
+    }
     for(const option of scope.querySelectorAll('option[value^="levare_"]')) {
-      option.hidden=currentModelFamily()!=='levare_v1';
+      option.hidden = !levare || (groupFamily && option.value !== "levare_selection");
       if(option.hidden && scope.value===option.value)scope.value='auto';
     }
     const learnedHelp=element('#v2TrainFinetuneHelp');
-    if(learnedHelp)learnedHelp.textContent=currentModelFamily()==='levare_v1'
+    if (learnedHelp) learnedHelp.textContent = groupFamily
+      ? "从 Levare v1 升级请选择自动或全部参数，保存到新目录。首次升级时仅新增的配置组参数使用最高 20 倍学习率，上限 0.0002。原有参数沿用你设置的学习率。"
+      : currentModelFamily()==='levare_v1'
       ? '先用人写的谱训练「学整段写法」。再用保存的检查点训练「听歌选写法」，教模型判断每段音乐适合怎么写。'
       : '首次在已有模型启用编排构思时，自动只训练构思模块，沿用检查点已有的音乐、写法和音频设置。';
     const intentOnly = scope.querySelector('option[value="intent_only"]');
     if (intentOnly) {
-      intentOnly.disabled = currentModelFamily() === "levare_v1";
+      intentOnly.disabled = levare;
       if (intentOnly.disabled && scope.value === "intent_only") scope.value = "auto";
     }
   }
@@ -4687,9 +4856,18 @@ const TASK_KIND_LABEL = {
   candidate_budget: "训练来源学习份额估算",
   chart_stream_train: "连续谱面训练", chart_stream_generate: "连续谱面生成",
   composer_v2_train: "Composer v2 训练", composer_v2_generate: "Composer v2 生成",
+  composer_v2_generation_queue: "批量生成", composer_v2_auto_quality_audit: "两级自动素材体检",
+  composer_v2_evaluate: "采音与选优评估", composer_v2_candidate_audit: "候选审查",
   composer_train: "chart_composer_v1 训练", composer_generate: "chart_composer_v1 生成",
   preprocess: "预处理", train: "训练", generate: "生成", form_train: "song-form 训练", form_generate: "song-form 生成", form_analyze: "song-form 分析", form_revise: "song-form 修订", intensity: "强度曲线", gold: "金标集", acceptance: "验收",
 };
+function taskDisplayLabel(task) {
+  const family = task.result?.model_family || task.result?.effective_settings?.model_family || task.model_family;
+  const action = {composer_v2_train:"训练", composer_v2_generate:"生成", composer_v2_generation_queue:"批量生成"}[task.kind];
+  if (action && family) return `${composerFamilyLabel(family)} ${action}`;
+  return TASK_KIND_LABEL[task.kind] || task.kind;
+}
+
 const taskWatchers = new Map();
 const trainingMetricSupportCache = new Map();
 
@@ -4712,7 +4890,9 @@ function generationStallDetail(stall) {
 
 function composerV2ProgressState(task) {
   const result=task.result||{},settings=result.effective_settings||{};
-  const batch=result.composer_v2_batch_progress||result.composer_v2_batch;
+  const live = ['queued','running','cancelling'].includes(task.status);
+  const batch = live ? result.composer_v2_batch_progress || result.composer_v2_batch
+    : result.composer_v2_batch || result.composer_v2_batch_progress;
   const single=result.composer_v2_generation_progress;
   const stalls=task.status==='running'?result.composer_v2_generation_stalls||[]:[];
   if(batch?.count>1) {
@@ -4749,8 +4929,11 @@ function composerV2ProgressState(task) {
     return {batch,rows,stalls,progress:Math.min(1,Math.max(0,progress)),elapsed:batch.elapsed_sec,eta,
       indeterminate:batch.status==='preparing'};
   }
-  return {batch:null,rows:single&&single.index!==0?[{...single,stall:stalls[0]}]:[],stalls,
-    progress:Math.min(1,Math.max(0,Number(single?.progress)||0)),
+  const terminalStage = ['completed','cancelled','failed'].includes(task.status) ? task.status : null;
+  const row = single && single.index !== 0 ? {...single, stall:stalls[0]} : null;
+  if (row && terminalStage) Object.assign(row, {stage:terminalStage, status:terminalStage, eta_sec:null});
+  return {batch:null,rows:row?[row]:[],stalls,
+    progress:task.status==='completed'?1:Math.min(1,Math.max(0,Number(single?.progress)||0)),
     elapsed:single?.elapsed_sec,eta:task.status==='running'&&!stalls.length&&Number.isFinite(single?.eta_sec)?single.eta_sec:null,
     indeterminate:!single?.audio_duration_sec&&single?.status!=='completed'};
 }
@@ -4763,22 +4946,34 @@ function renderGenerationProgress(task) {
   const state=composerV2ProgressState(task),signature=JSON.stringify([task.task_id,task.status,state]);
   if(panel._signature===signature)return;
   panel._signature=signature;
+  const running = ['queued','running'].includes(task.status);
   const timing=state.eta!==null?`预计还需约 ${generationTime(state.eta)} · `:
     !state.stalls.length&&['queued','running'].includes(task.status)?'剩余时间正在估算 · ':'';
-  summary.textContent=`${state.batch?`已完成 ${state.batch.completed||0}/${state.batch.count} 张 · 并行 ${state.batch.active?.length||0}/${state.batch.parallel||1} 张 · `:''}${state.elapsed!=null?`已用 ${generationTime(state.elapsed)} · `:''}${timing}按已写歌曲位置估算进度`;
+  const overview = [];
+  if (state.batch) {
+    overview.push(`已成功 ${state.batch.completed||0}/${state.batch.count} 张`);
+    if (state.batch.failed) overview.push(`失败 ${state.batch.failed} 张`);
+    if (running) overview.push(`并行 ${state.batch.active?.length||0}/${state.batch.parallel||1} 张`);
+  }
+  if (state.elapsed != null) overview.push(`已用 ${generationTime(state.elapsed)}`);
+  if (running) overview.push(`${timing}按已写歌曲位置估算进度`);
+  summary.textContent = overview.join(" · ");
   list.replaceChildren();
   const order={running:0,failed:1,queued:2,unknown:2,cancelled:3,completed:4};
   for(const row of [...state.rows].sort((a,b)=>(order[a.status]??2)-(order[b.status]??2)||(a.index||0)-(b.index||0))) {
     const card=document.createElement('div');card.className='generation-chart-progress';card.dataset.status=row.stall?'stalled':row.status||'running';
     const heading=document.createElement('div'),name=document.createElement('strong'),stage=document.createElement('span');
     heading.className='generation-chart-heading';name.textContent=`第 ${row.index||1} 张 · seed ${row.seed??'—'}`;
-    stage.textContent=row.stall?'疑似卡滞':generationStageLabel(row.stage);heading.append(name,stage);card.append(heading);
+    const stopped = !running && ['running','queued','unknown'].includes(row.status);
+    stage.textContent = stopped ? '任务已结束，未收到该张的最终进度' :
+      row.stall ? '疑似卡滞' : generationStageLabel(row.stage);
+    heading.append(name,stage);card.append(heading);
     const detail=document.createElement('p');
-    const percent=['completed','failed'].includes(row.status)?100:Math.min(99,Math.floor((row.progress||0)*100));
+    const percent = row.status === 'completed' ? 100 : Math.min(99,Math.floor((row.progress||0)*100));
     detail.textContent=[row.audio_duration_sec?`${generationTime(row.audio_sec)} / ${generationTime(row.audio_duration_sec)}（${percent}%）`:null,
       row.events!=null?`${row.events} 个事件`:null,row.elapsed_sec!=null?`用时 ${generationTime(row.elapsed_sec)}`:null,
-      row.stall?generationStallDetail(row.stall):row.status==='running'&&Number.isFinite(row.eta_sec)?`预计还需约 ${generationTime(row.eta_sec)}`:null].filter(Boolean).join(' · ');
-    if(!row.stall&&row.status==='running'&&row.updated_at&&Date.now()/1000-row.updated_at>10)detail.textContent+=` · 上次进度更新 ${Math.floor(Date.now()/1000-row.updated_at)} 秒前`;
+      row.stall?generationStallDetail(row.stall):running&&row.status==='running'&&Number.isFinite(row.eta_sec)?`预计还需约 ${generationTime(row.eta_sec)}`:null].filter(Boolean).join(' · ');
+    if(running&&!row.stall&&row.status==='running'&&row.updated_at&&Date.now()/1000-row.updated_at>10)detail.textContent+=` · 上次进度更新 ${Math.floor(Date.now()/1000-row.updated_at)} 秒前`;
     if(row.error)detail.textContent+=` · ${row.error}`;
     card.append(detail);
     const track=document.createElement('div'),bar=document.createElement('div');track.className='generation-chart-track';
@@ -4789,7 +4984,8 @@ function renderGenerationProgress(task) {
     }
     list.append(card);
   }
-  if(!state.rows.length)list.textContent='正在准备，收到进度后会显示每张谱面。';
+  if (!state.rows.length) list.textContent = ['running','queued'].includes(task.status)
+    ? '正在准备，收到进度后会显示每张谱面。' : '本次任务没有逐张进度记录。';
 }
 
 function trainingSupportPaths(task) {
@@ -4974,7 +5170,7 @@ function renderTask(task) {
   const epoch = element("#taskEpoch");
   const logs = element("#taskLogs");
   const epochStatus = trainingEpochStatus(task);
-  if (kind) kind.textContent = `${TASK_KIND_LABEL[task.kind] || task.kind} · ${task.task_id}`;
+  if (kind) kind.textContent = `${taskDisplayLabel(task)} · ${task.task_id}`;
   if (status) status.textContent = ({queued: "排队中", running: "运行中", cancelling: "正在取消", completed: "已完成", failed: "失败", cancelled: "已中断", archived: "历史记录"})[task.status] || task.status;
   if (progress) {
     const unknownTrainingTarget = task.kind === "train" && !epochStatus?.knownTarget;
@@ -5045,6 +5241,17 @@ function composerGenerationSummary(task) {
     const reviewSummary = report.levare_review?.status === "disabled"
       ? "草稿复核关闭；"
       : Number.isInteger(acceptedTransactions) ? `草稿复核接受 ${acceptedTransactions} 次修改；` : "";
+    const groups = report.configuration_groups;
+    const groupSummary = groups?.enabled
+      ? Number.isInteger(groups.observable)
+        ? `成稿回看中，${groups.observable} 组有可核对的动作特征，${groups.recognized} 组首选判断相符。${groups.overlapping} 组出现星轨交叠。`
+        : '配置组引导已启用。'
+      : groups?.enabled === false ? '配置组引导关闭。' : '';
+    const strict = report.strict_inner;
+    const strictSummary = strict?.status === 'failed'
+      ? `严格内无检查失败，${strict.error || "请查阅生成日志"}。`
+      : strict?.mode && strict.mode !== 'off'
+      ? `严格内无${strict.mode === "enforce" ? "拦截" : "仅报告"}，成稿确认 ${strict.confirmed} 处，待核对 ${strict.uncertain} 处。` : '';
     const learnedSummary = intent?.requested === 'learned' ? ({
       selected:'本次选到了新构思。',
       abstained:'本次没选到合适的新构思，沿用原有构思。',
@@ -5054,7 +5261,7 @@ function composerGenerationSummary(task) {
       : ({selected:intent?.max_logit_shift>0?'构思已引导局部试写；':'已选编排构思；',
       abstained:'构思未通过适用性判断；'})[intent?.status]
       ?? (intent?.requested==='off'?'已关闭编排构思；':''));
-    return `${label}；实际 seed ${report.seed??settings.seed??"未记录"}；${settingsSummary}${rankSummary}${intentSummary}${reviewSummary}候选数 ${report.candidates??settings.candidates??"未记录"}；${scope}冲突恢复预算 ${report.recovery_budget??report.rollback_windows??settings.rollback_windows??2} 次；全曲实际撤回 ${report.rollbacks_count??report.rollbacks?.length??0} 次，Hold时值修复 ${report.duration_repairs_count??report.duration_repairs?.length??0} 次；放行冲突事件 ${report.accepted_with_conflicts_count??0} 个；详见 .composer_v2.json 和冲突报告，仍需试听与游玩检查。`;
+    return `${label}；实际 seed ${report.seed??settings.seed??"未记录"}；${settingsSummary}${rankSummary}${intentSummary}${groupSummary}${strictSummary}${reviewSummary}候选数 ${report.candidates??settings.candidates??"未记录"}；${scope}冲突恢复预算 ${report.recovery_budget??report.rollback_windows??settings.rollback_windows??2} 次；全曲实际撤回 ${report.rollbacks_count??report.rollbacks?.length??0} 次，Hold时值修复 ${report.duration_repairs_count??report.duration_repairs?.length??0} 次；放行冲突事件 ${report.accepted_with_conflicts_count??0} 个；详见 .composer_v2.json 和冲突报告，仍需试听与游玩检查。`;
   }
   if (task.kind !== "composer_generate") return null;
   const result=task.result||{},report=result.composer_report||{},settings=result.effective_settings||{};
@@ -5553,6 +5760,8 @@ function selectedDatasetItems() {
 function effectiveHandPolicy() {
   const choice = valueOrDefault('#v2TrainHandPlanPolicy','auto');
   if (currentTrainingMode()!=='resume' && choice!=='auto') return choice;
+  if (currentModelFamily() === "levare_v2" && (currentTrainingMode() === "fresh"
+    || (currentTrainingMode() === "finetune" && ["auto", "all"].includes(valueOrDefault("#v2TrainFinetuneScope", "auto"))))) return "contact_memory_v2";
   if (currentModelFamily() === "levare_v1" && currentTrainingMode() === "fresh") return "contact_memory_v2";
   return currentTrainingMode()!=='fresh' && checkpointInspection.key===currentCheckpointKey()
     && checkpointInspection.data?.model_config?.hand_plan_policy || 'off';
@@ -6205,7 +6414,7 @@ async function inspectManifest({ preview = true } = {}) {
     `过滤原因：${reasonText}`,
     `音频状态：${Object.entries(data.audio_statuses || {}).map(([key, count]) => `${key}=${count}`).join(", ") || "无"}`,
   ];
-  if(['chart_composer_v2','levare_v1','chart_composer_v1','song_form_v1','song_form_v2','chart_stream_v1'].includes(currentModelFamily()))lines.push('这是清单 QC 统计；实际训练还会重新解析、应用训练过滤和质量标注，并按验证设置划分');
+  if(['chart_composer_v2','levare_v1','levare_v2','chart_composer_v1','song_form_v1','song_form_v2','chart_stream_v1'].includes(currentModelFamily()))lines.push('这是清单 QC 统计；实际训练还会重新解析、应用训练过滤和质量标注，并按验证设置划分');
   setManifestStatus(lines.join("｜"), data.usable_difficulty_count > 0 ? "good" : "warn");
   renderProcessingErrors(data.processing_errors || []);
   const validation = element("#validationManifestPath");
@@ -6805,12 +7014,15 @@ async function inspectCheckpoint({ autoPreprocess = false, preserveEditableConfi
     const family = currentModelFamily(), label = composerFamilyLabel(family);
     if(!checkpointPath)throw new Error(`请填写 ${label} checkpoint 路径`);
     const request=++checkpointInspectRequest,key=currentCheckpointKey();
-    const data=await api("/api/composer-v2/inspect",{checkpoint:checkpointPath, model_family:family});
+    const data=await api("/api/composer-v2/inspect",{checkpoint:checkpointPath, model_family:family, mode});
     if(request!==checkpointInspectRequest || key!==currentCheckpointKey())return null;
     const allowed=!!data.valid && (mode==="resume"?data.can_resume:data.can_init);
     data.valid=allowed;checkpointInspection={key,data};
-    if(allowed)applyComposerV2Inspection(data,{preserveEditableBatch:preserveEditableConfig});
-    setCheckpointStatus(allowed?`${label} checkpoint 可用于当前训练方式`:data.error||(data.errors||[]).join("；")||"检查点不支持当前训练方式",allowed?"good":"warn");
+    if(allowed)applyComposerV2Inspection(data);
+    const availability = data.target_family === 'levare_v2'
+      ? '可从 Levare v1 微调到 Levare v2，请使用新的输出目录。'
+      : `${label} 检查点可用于当前训练方式`;
+    setCheckpointStatus(allowed?availability:data.error||(data.errors||[]).join("；")||"检查点不支持当前训练方式",allowed?"good":"warn");
     const box=element("#checkpointDetails");if(box){box.hidden=false;box.textContent=JSON.stringify(data,null,2);}
     updateTrainingControls();return data;
   }
@@ -6915,7 +7127,11 @@ async function inspectGenerationCheckpoint() {
   if(usesComposerV2Controls(data.model_family)) {
     const label = composerFamilyLabel(data.model_family);
     setGenerationStatus(data.valid?`${label} checkpoint 可用于生成；${data.generation_capabilities?.continuous_time?'连续事件（无固定拍数输出边界）':'旧窗口方式'}；条件策略 ${data.condition_contract?.policy||'level_only_v1'}${data.condition_contract?.policy==='radar_style_v1'?'':'；未训练 Radar / Style 能力'}`:data.error||(data.errors||[]).join("；")||`${label} checkpoint 不可用`,data.valid?"good":"warn");
-    const box=element("#generationPlannerStatus");if(box)box.textContent=`模型族：${data.model_family}；${data.generation_capabilities?.continuous_time?"连续事件；仅歌曲结束有EOS":"旧点：固定窗口结束符"}`;
+    const box = element("#generationPlannerStatus");
+    if (box) box.textContent = data.valid
+      ? [label, data.generation_capabilities?.continuous_time ? "连续事件" : "旧版窗口",
+         data.generation_capabilities?.configuration_groups ? "配置组学习可用" : ""].filter(Boolean).join(" · ")
+      : "请检查模型族与所选权重是否匹配。";
     window.MaichartWorkflow?.refresh();
     return data;
   }
@@ -7153,9 +7369,14 @@ async function submitTrain(options = {}) {
   }
   if(usesComposerV2Controls(payload.model_family)) {
     validateV2NumericInputs('#composerV2TrainingControls');
+    if (payload.mode === 'resume') {
+      const exhausted = composerV2ResumeWorkError(checkpointInspection.data, payload.epochs, payload.max_steps);
+      if (exhausted) throw new Error(exhausted);
+    }
     if(payload.musical_relation_fraction>=1)throw new Error('乐句强化上限须小于 1。');
-    if(options.autoPreprocess)throw new Error("Composer v2 请先准备训练 manifest");
+    if(options.autoPreprocess)throw new Error("请先准备训练清单。");
     const backend=await api("/api/status");
+    if (payload.model_family === "levare_v2" && !backend.training_capabilities?.levare_v2_training) throw new Error("请重启 WebUI 后台以载入 Levare v2 训练。");
     if (payload.model_family === "levare_v1" && !backend.training_capabilities?.levare_v1_training) throw new Error("当前后台不支持 Levare v1 训练。");
     if(payload.finetune_scope?.startsWith('levare_phrase_') && !backend.training_capabilities?.levare_phrase_codes)
       throw new Error('微调新构思需要新版 WebUI 后台。');
@@ -7173,7 +7394,7 @@ async function submitTrain(options = {}) {
     if(payload.intensity_curve && !backend.training_capabilities?.composer_v2_intensity_curve)throw new Error('新版强度曲线训练需要更新后的 WebUI 后台，请重启后台后提交。');
     if(payload.rhythm_structure && !backend.training_capabilities?.composer_v2_rhythm_evidence_v2)
       throw new Error('逐拍参考证据与混合分音学习需要更新后的 WebUI 后台，请重启当前后台后提交。');
-    if(backend.training_capabilities?.composer_v2_api_contract!=="composer_v2_continuous_events_v3")throw new Error("当前后台不支持 Composer v2 条件与自动节拍合同，请重启为更新后的 WebUI 后台再提交；请先妥善处理正在运行的任务。");
+    if(backend.training_capabilities?.composer_v2_api_contract!=="composer_v2_continuous_events_v3")throw new Error("当前后台不支持所选模型的条件设置和自动节拍。请重启为更新后的 WebUI 后台，已有任务结束后再操作。");
     if (backend.training_capabilities?.composer_v2_memory_budgets !== true &&
         ((payload.cuda_memory_budget_gb ?? 0) !== 0 || (payload.audio_cache_gb ?? 0.25) !== 0.25)) {
       throw new Error('自定义显存与音频缓存预算需要更新后的 WebUI 后台，请重启后台后提交。');
@@ -7789,7 +8010,7 @@ function applyV2GenPreset(presetName) {
   const chosen = presets[presetName];
   if (!chosen) return;
   const {v2GeneratePhraseRankPolicy: rank, ...controls} = chosen.values;
-  const levare = currentGenerationFamily() === "levare_v1";
+  const levare = ["levare_v1", "levare_v2"].includes(currentGenerationFamily());
   if (levare) controls.v2GenerateLevareReview = true;
   applyControlMap(controls);
   updateV2BatchControls();
@@ -8988,13 +9209,15 @@ async function submitGenerate() {
   if(usesComposerV2Controls(payload.model_family)) {
     validateV2NumericInputs('#composerV2GenerationControls');validateV2NumericInputs('#generationTargetGroup');
     const status=await api("/api/status");
+    if (payload.model_family === "levare_v2" && !status.training_capabilities?.levare_v2_generation) throw new Error("请重启 WebUI 后台以载入 Levare v2 生成。");
+    if (payload.strict_inner && payload.strict_inner !== 'off' && !status.training_capabilities?.strict_inner) throw new Error("请重启 WebUI 后台以载入严格内无检查。");
     if (payload.model_family === "levare_v1" && !status.training_capabilities?.levare_v1_generation) throw new Error("当前后台不支持 Levare v1 生成。");
-    if(status.training_capabilities?.composer_v2_api_contract!=="composer_v2_continuous_events_v3")throw new Error("当前后台不支持 Composer v2 条件与自动节拍合同，请重启为更新后的 WebUI 后台再提交；请先妥善处理正在运行的任务。");
+    if(status.training_capabilities?.composer_v2_api_contract!=="composer_v2_continuous_events_v3")throw new Error("当前后台不支持所选模型的条件设置和自动节拍。请重启为更新后的 WebUI 后台，已有任务结束后再操作。");
     if(payload.intensity_profile && !status.training_capabilities?.composer_v2_intensity_curve)throw new Error('编辑曲线需要更新后的 WebUI 后台。');
     requireV2ExhaustionSupport(status,payload);
     requireV2SplitSamplingSupport(status,payload);
     const data=await api("/api/composer-v2/generate",payload);
-    watchTask(data.task_id,task=>{if(task.status==="completed")setAcceptanceStatus(composerV2CompletionMessage(task),(task.result?.composer_v2_report?.accepted_with_conflicts_count>0 || task.result?.composer_v2_batch?.failed>0 || task.result?.composer_v2_batch?.charts?.some(x=>x.accepted_with_conflicts_count>0))?"warn":"good");});
+    watchTask(data.task_id,task=>{if(task.status==="completed")setAcceptanceStatus(composerV2CompletionMessage(task),(task.result?.composer_v2_report?.accepted_with_conflicts_count>0 || task.result?.composer_v2_report?.strict_inner?.status==="failed" || task.result?.composer_v2_report?.strict_inner?.confirmed>0 || task.result?.composer_v2_batch?.failed>0 || task.result?.composer_v2_batch?.charts?.some(x=>x.accepted_with_conflicts_count>0))?"warn":"good");});
     return;
   }
   if (payload.model_family === "chart_composer_v1") {
@@ -9264,7 +9487,7 @@ async function refreshLogs() {
   (data.logs || []).forEach((entry) => {
     const row = document.createElement("div");
     row.className = "log-row";
-    const label = `${entry.started || ""} · ${TASK_KIND_LABEL[entry.kind] || entry.kind} · ${entry.status}`;
+    const label = `${entry.started || ""} · ${taskDisplayLabel(entry)} · ${entry.status}`;
     row.textContent = `${label} · ${formatBytes(entry.bytes)} · ${entry.task_id || ""}`
       + (entry.error ? ` · ${String(entry.error).split("\n")[0]}` : "");
     if (entry.download) {
@@ -9339,6 +9562,8 @@ if (intensityCurveState.profile) {
   document.addEventListener(type, (event) => {
     const target = event.target;
     if (!target || !target.id || target.type === "file") return;
+    if (event.isTrusted && (target.id === "modelFamily" || Object.hasOwn(recommendedLearning, target.id)))
+      target.dataset.learningEdited = "1";
     if (target.id === "learningRate") target.dataset.touched = "1";
     if (target.id === "contextTokens") target.dataset.touched = "1";
     if (target.id === 'v2TrainFutureConfigurationWeight') target.dataset.touched = '1';
@@ -9386,6 +9611,12 @@ on("#tapOnSlideThresholdMs", "change", () => {
 on("#levarePreferencesFile", "change", (event) =>
   upload("levare_preferences", event.target.files[0], "#levarePreferencesPath", "#levarePreferencesUploadStatus"));
 on("#trainingCompatibility", "change", updateTrainingModelChoices);
+on("#v2RestoreLearning", "click", restoreRecommendedLearning);
+on("#v2TrainFinetuneScope", "change", () => {
+  updateTrainingControls();
+  renderMechanicsSources();
+  window.MaichartWorkflow?.refresh();
+});
 on("#generationModelFamily", "change", () => {
   generationInspectRequest += 1;
   generationInspection = { path: "", data: null };
@@ -9398,8 +9629,8 @@ on("#modelFamily", "change", () => {
   generationInspectRequest += 1;
   checkpointInspectRequest += 1;
   const directory = element("#checkpointDir");
-  if (directory && (currentModelFamily() === "chart_composer_v2" && currentTrainingMode() === "fresh"
-      || ["checkpoints/chart_composer_v2", "checkpoints/levare_v1"].includes(directory.value.trim()))) {
+  if (directory && (!directory.value.trim() || ["checkpoints/chart_composer_v2",
+      "checkpoints/levare_v1", "checkpoints/levare_v2"].includes(directory.value.trim()))) {
     directory.value = "checkpoints/" + currentModelFamily();
   }
   generationInspection = { path: "", data: null };
@@ -9438,16 +9669,16 @@ on("#v2TrainMusicalContext", "change", () => {updateTrainingControls();saveSetti
 for(const id of ["v2TrainMusicalRelationPolicy","v2TrainFutureConfigurationPolicy"])
   on("#"+id, "change", () => {updateTrainingControls();saveSettings();});
 on("#v2TrainChartgateSetup", "click", initializeV2Chartgate);
-for(const key of ['batch_size','grad_accumulation','batch_layout']) {
-  for(const eventName of ['input','change']) {
-    on('#'+v2FieldId(key),eventName,event=>{event.target.dataset.batchEdited='1';saveSettings();});
+for (const key of COMPOSER_V2_RESUME_EDITABLE_FIELDS) {
+  for (const eventName of ['input', 'change']) {
+    on('#' + v2FieldId(key), eventName, event => {
+      if (currentTrainingMode() === 'resume') event.target.dataset.resumeEdited = '1';
+    });
   }
 }
-on('#trainingCheckpointPath','input',()=>{
-  for(const key of ['batch_size','grad_accumulation','batch_layout']) {
-    const node=element('#'+v2FieldId(key));if(node)delete node.dataset.batchEdited;
-  }
-});
+on('#trainingCheckpointPath','input',clearV2ResumeEdits);
+on('#trainingMode','change',clearV2ResumeEdits);
+on('#modelFamily','change',clearV2ResumeEdits);
 on("#v2TrainQualityEnabled", "change", () => {updateTrainingControls();saveSettings();});
 on('#v2TrainHandPlanPolicy','change',()=>{renderMechanicsSources();invalidateTrainingSourcePreview(false);saveSettings();});
 on('#v2MechanicsSourceList','change',event=>{
@@ -9698,7 +9929,10 @@ on("#datasetSelect", "change", async (event) => {
 
 on("#trainingCheckpointFile", "change", async (event) => {
   const data = await upload("checkpoint", event.target.files[0], "#trainingCheckpointPath", "#trainingCheckpointUploadStatus");
-  if (data) invalidateCheckpointInspection("checkpoint 已更新，请点击『检查 checkpoint』确认它与当前 manifest 兼容。");
+  if (data) {
+    clearV2ResumeEdits();
+    invalidateCheckpointInspection("checkpoint 已更新，请点击『检查 checkpoint』确认它与当前 manifest 兼容。");
+  }
 });
 
 on("#datasetZip", "change", async (event) => {

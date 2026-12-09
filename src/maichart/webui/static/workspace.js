@@ -39,7 +39,7 @@
     const search = compare
       ? `${nameOf('v2GeneratePhraseSearch')} · 每次最多比较 ${candidates} 种 · 偏好 ${nameOf('v2GeneratePhraseRankPolicy')}`
       : '逐步生成';
-    if (currentGenerationFamily() === "levare_v1") {
+    if (["levare_v1", "levare_v2"].includes(currentGenerationFamily())) {
       const review = document.getElementById("v2GenerateLevareReview")?.checked;
       return `写谱方式 · ${search} · 成稿复核${review ? "开启" : "关闭"}`;
     }
@@ -336,9 +336,12 @@
       mode==='resume' ? '音乐与写法联动、局部写法及微调范围均继承 checkpoint。'
         : `音乐与写法联动：${nameOf('v2TrainMusicalRelationPolicy')}${value('v2TrainMusicalRelationPolicy')==='off'?'':` · 强化上限 ${value('v2TrainMusicalRelationFraction')}`}；局部写法学习：${nameOf('v2TrainFutureConfigurationPolicy')}${value('v2TrainFutureConfigurationPolicy')==='off'?'':` · 学习权重 ${value('v2TrainFutureConfigurationWeight')}`}`,
       ...(mode==='finetune' ? [`微调范围：${nameOf('v2TrainFinetuneScope')}`] : []),
-      ...(value('v2TrainIntentPolicy')==='phrase_intent_v1' ? ['编排构思学习 · 启用（实验）'] : []),
+      ...(selectedFamily === 'levare_v2' ? ['编排构思 · 配置组联合学习']
+        : selectedFamily === 'levare_v1' ? ['编排构思 · 集成全曲构思']
+        : value('v2TrainIntentPolicy')==='phrase_intent_v1' ? ['编排构思学习 · 启用（实验）'] : []),
+      `曲线 · ${nameOf('v2TrainIntensityCurve')}。星轨 · ${nameOf('v2TrainSlideRouteLearning')}`,
       ...(handPlanEnabled() ? [`手顺学习 · ${handPolicyNames[effectiveHandPolicy()]}`] : []),
-      `前文纠错训练 · ${nameOf('v2TrainTimingRecovery')}`,
+      ...(selectedFamily === 'chart_composer_v2' ? [`前文纠错训练 · ${nameOf('v2TrainTimingRecovery')}`] : []),
       ...(value('v2TrainTrainingWindowEvents') ? [`每个训练片段最多 ${value('v2TrainTrainingWindowEvents')} 组目标事件`] : []),
       `总目标 ${value("v2TrainEpochs")} 轮 · 批大小 ${value("v2TrainBatchSize")} × 累积 ${value("v2TrainGradAccumulation")}（单步等效 ${Number(value("v2TrainBatchSize"))*Number(value("v2TrainGradAccumulation"))}） · 精度 ${nameOf("v2TrainPrecision")}`,
       `显存优化：${nameOf("v2TrainActivationCheckpointing")} · CUDA 预算 ${Number(value("v2TrainCudaMemoryBudgetGb")) > 0 ? `${value("v2TrainCudaMemoryBudgetGb")} GiB` : "自动"} · 音频内存缓存 ${value("v2TrainAudioCacheGb", "0.25")} GiB`,
@@ -389,13 +392,13 @@
       `目标等级 ${value("level")} · 生成 ${value("v2GenerateCount","1")} 张完整谱面${Number(value("v2GenerateCount","1"))>1?`（并行 ${Math.min(Number(value("v2GenerateCount","1")),Number(value("v2GenerateParallel","1")))}）`:""} · 种子 ${value("seed").trim()||"自动"}`,
       v2GenerationSearchSummary(),
       ...(value('v2GenerateIntentMode')==='off' && !document.getElementById('v2GenerateIntentMode')?.disabled ? ['编排构思 · 已关闭'] : []),
-      `防无理保护：${checked("v2GenerateInterceptTapOnSlide")?`防撞尾（${value("v2GenerateTapOnSlideThresholdMs")}ms）`:"不拦撞尾"}${checked("v2GenerateInterceptSlideHeadTap")?" ＋ 防星头抢拍":""} · Touch：${nameOf("v2GenerateTouchReachabilityPolicy")}`,
+      `防无理保护：${checked("v2GenerateInterceptTapOnSlide")?`防撞尾（${value("v2GenerateTapOnSlideThresholdMs")}ms）`:"不拦撞尾"}${checked("v2GenerateInterceptSlideHeadTap")?" ＋ 防星头抢拍":""} · 严格内无 ${nameOf("v2GenerateStrictInner")} · Touch：${nameOf("v2GenerateTouchReachabilityPolicy")}`,
       `采音温度 ${value("v2GenerateTemperature")}${document.getElementById('v2GenerateOnsetStrength')?.disabled?'':`（重音贴合 ${value("v2GenerateOnsetStrength","1")}）`} · 配置温度 ${document.getElementById('v2GenerateActionTemperature')?.disabled?"跟随采音":value("v2GenerateActionTemperature")||"跟随采音"} · 冲突恢复 ${value("v2GenerateRollbackWindows")} 次`,
       `Radar / Style：${typeof v2ConditionCapability==='function' && v2ConditionCapability().enabled ? `手动指定 ${Object.values(v2ConditionState).filter(item=>item.override).length} 项；其余自动由音乐决定` : '由音乐与等级自动决定'}`,
       (typeof ComposerReferenceTempo !== "undefined" && ComposerReferenceTempo.current())
         ? document.getElementById("v2ReferenceActive").textContent
         : `时钟：${value("tempoMap").trim()?"手动 tempo map 优先":value("bpm").trim()?`手动 BPM ${value("bpm").trim()}`:`BPM 自动（${nameOf("v2GenerateTempoDetection")}）`} · ${document.getElementById('v2GenerateAutoFirst')?.checked?'第一拍自动对准':`手动首拍 ${value("first")} 秒`}`,
-      `输出：${value("outputPath") || (currentGenerationFamily() === "levare_v1" ? "outputs/levare_v1/maidata.txt" : "outputs/composer_v2/maidata.txt")}；附带报告 .composer_v2.json`]);
+      `输出：${value("outputPath") || (["levare_v1", "levare_v2"].includes(currentGenerationFamily()) ? `outputs/${currentGenerationFamily()}/maidata.txt` : "outputs/composer_v2/maidata.txt")}；附带报告 .composer_v2.json`]);
     updateResourceEstimate("generation", usesComposerV2Controls(currentGenerationFamily()), "generate");
     advancedCount("training");
   }
@@ -418,16 +421,13 @@
     if (!select) return;
     const selected = typeof activeTaskId !== "undefined" ? activeTaskId : select.value;
     const options = [...tasks.values()].reverse();
-    const signature = JSON.stringify(options.map((task) => [task.task_id, task.status, task.message]));
+    const signature = JSON.stringify(options.map((task) => [task.task_id, task.status, task.message, task.result?.model_family]));
     if (select.dataset.signature !== signature) {
       select.dataset.signature = signature;
       select.replaceChildren(...(options.length ? options.map((task) => {
         const option = document.createElement("option"); option.value = task.task_id;
-        const label = task.result?.model_family === "levare_v1" && task.kind === "composer_v2_train"
-          ? "Levare v1 训练"
-          : task.result?.model_family === "levare_v1" && task.kind === "composer_v2_generate"
-          ? "Levare v1 生成"
-          : taskLabels[task.kind] || task.kind;
+        const label = typeof taskDisplayLabel === "function" && ["composer_v2_train", "composer_v2_generate", "composer_v2_generation_queue"].includes(task.kind)
+          ? taskDisplayLabel(task) : taskLabels[task.kind] || task.kind;
         option.textContent = `${label} · ${stateLabels[task.status] || task.status} · ${task.task_id}`;
         return option;
       }) : [new Option("暂无任务", "")]));

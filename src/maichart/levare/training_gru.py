@@ -116,6 +116,7 @@ class TrainingGRU:
         self.hits = 0
         self.unavailable = False
         self.owner = None
+        self.prefetch = None
 
     def __getstate__(self):
         # Device graphs are runtime state, including when a model is deep-copied.
@@ -144,6 +145,11 @@ class TrainingGRU:
             self.pending = key
             if self.hits < 4:
                 return gru(x)[0]
+            # The loader's worker can pin new CPU storage via CUDA. A process-
+            # wide graph capture must not overlap that allocation. Wait only
+            # on the first capture of a hot shape, never on ordinary replays.
+            if self.prefetch:
+                self.prefetch[0].result()
             # Retain a single hot shape. A pending backward holds its own reference.
             self.recording = None
             try:

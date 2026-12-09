@@ -30,8 +30,11 @@ class PostProcessConfig:
     note_repair_mode: str = "delete"
     touch_reachability_policy: str = "off"
     touch_cohold_radius: float = 180.0
+    strict_inner: str = "off"
 
     def __post_init__(self):
+        from maichart.generation.muri.strict_inner import validate_mode
+        validate_mode(self.strict_inner)
         from maichart.generation.muri.touch_reachability import validate_touch_reachability
         self.touch_reachability_policy, self.touch_cohold_radius = validate_touch_reachability(
             self.touch_reachability_policy, self.touch_cohold_radius

@@ -111,7 +111,14 @@ def admit_physical_conflict(guard,rejected,after):
         if not details or point.beat<=after or _event_syntax_error(point.note_text):continue
         second,finish,_,errors=guard._lifetime(point)
         if errors or second<0 or finish>guard.audio_end+1e-8:continue
-        trial=deepcopy(guard);trial.commit(point)
+        trial=deepcopy(guard)
+        if getattr(guard, 'strict_inner', 'off') == 'enforce':
+            # A native SlideTooFast may also have confirmed pre-launch
+            # evidence. Check the retained prefix, not just the display kind.
+            trial.accepts(point)
+            if trial.last_strict_inner:
+                continue
+        trial.commit(point)
         return point,trial,details
     return None
 

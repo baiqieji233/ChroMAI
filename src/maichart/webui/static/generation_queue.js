@@ -23,7 +23,7 @@
     },
     "节拍与检查": {
       tempo_detection:"v2GenerateTempoDetection", tempo_octave_policy:"v2GenerateTempoOctavePolicy", downbeat_alignment:"v2GenerateDownbeatAlignment",
-      exhaustion_policy:"v2GenerateExhaustionPolicy", intercept_tap_on_slide:"v2GenerateInterceptTapOnSlide",
+      exhaustion_policy:"v2GenerateExhaustionPolicy", strict_inner:"v2GenerateStrictInner", intercept_tap_on_slide:"v2GenerateInterceptTapOnSlide",
       tap_on_slide_threshold_ms:"v2GenerateTapOnSlideThresholdMs", intercept_slide_head_tap:"v2GenerateInterceptSlideHeadTap",
       forward_feasibility:"v2GenerateForwardFeasibility", forward_tap_on_slide_ms:"v2GenerateForwardTapOnSlideMs",
       touch_reachability_policy:"v2GenerateTouchReachabilityPolicy", touch_cohold_radius:"v2GenerateTouchCoholdRadius",
@@ -63,7 +63,8 @@
   const legacyDraftFields = new Set(["phrase_beats", "phrase_commit_beats", "self_refine"]);
   const levareOnly = new Set(["levare_review", "intent_temperature", "intent_top_p"]);
   function appliesToFamily(key, family, value) {
-    return family === "levare_v1" ? !legacyDraftFields.has(key) :
+    if (family === "levare_v2" && key === "intent_mode" && value === "learned") return false;
+    return ["levare_v1", "levare_v2"].includes(family) ? !legacyDraftFields.has(key) :
       !levareOnly.has(key) && !(key === "intent_mode" && value === "learned");
   }
   const defaults = {level:13.3, count:1, parallel:1, candidates:2, temperature:.9, action_temperature:.9, seed:null};
@@ -319,13 +320,18 @@
     text.append(settingsTable(song,true));
     showDialog(titleFor(song)+" · 生效参数",text);
   }
-  function inputFor(key,value) {
+  function inputFor(key,value,family) {
     const meta = fields.get(key);
     const source = meta.source;
     let el;
     if (source.tagName==="SELECT") {
       el = node("select");
-      for (const opt of source.options) el.append(option(opt.value,opt.textContent));
+      for (const opt of source.options) {
+        if (!appliesToFamily(key, family, opt.value)) continue;
+        const label = key === "intent_mode" && opt.value === "auto"
+          ? (family === "levare_v2" ? "自动（配置组）" : "原有构思（默认）") : opt.textContent;
+        el.append(option(opt.value, label));
+      }
       if (!Array.from(el.options).some(o=>o.value===String(value))) el.append(option(String(value),String(value)));
       el.value = String(value);
     } else {
@@ -427,7 +433,7 @@
       if (!key) return;
       const {values} = compose(isSong ? item : null);
       const actual = isPreset && single ? liveValue(key) : Object.hasOwn(values,key) ? values[key] : liveValue(key);
-      working[key] = actual ?? null;
+      working[key] = appliesToFamily(key, family, actual) ? actual ?? null : "auto";
       renderFields(key);
     },true);
     select.onchange = ()=>{add.disabled = !select.value;};
@@ -453,7 +459,7 @@
         for (const [key,f] of registered.filter(([,f])=>f.group===group)) {
           if (!Object.hasOwn(working,key)) options.append(option(key,f.label));
           else {
-            const el = old.get(key) || inputFor(key,working[key]);
+            const el = old.get(key) || inputFor(key,working[key],family);
             el.id="batch-param-"+key.replace(".","-");
             inputs.set(key,el);
             const label=node("label",f.label);
@@ -516,7 +522,7 @@
   }
 
   function applyToSingle(values) {
-    if (!usesComposerV2Controls(currentGenerationFamily())) throw new Error("请在生成页选择 Composer v2 或 Levare v1 模型");
+    if (!usesComposerV2Controls(currentGenerationFamily())) throw new Error("请在生成页选择 Composer v2 或 Levare 模型");
     const skipped=[];
     function apply(key, value) {
       if (key.startsWith("condition.")) {
@@ -733,7 +739,7 @@
   $("batchSinglePresets").onclick=()=>openLibrary(true);
   $("batchEditBase").onclick=()=>editSettings("base");
   $("batchCopyBase").onclick=()=>{
-    if (!usesComposerV2Controls(currentGenerationFamily())) {report("请先在生成页选择 Composer v2 或 Levare v1 模型。",true);return;}
+    if (!usesComposerV2Controls(currentGenerationFamily())) {report("请先在生成页选择 Composer v2 或 Levare 模型。",true);return;}
     const checkpoint=$("checkpointPath").value.trim();
     const values={};
     for (const [key,f] of fields) {

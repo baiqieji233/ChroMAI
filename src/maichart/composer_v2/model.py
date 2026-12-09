@@ -9,6 +9,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from .defaults import AUDIO_WRITING_POLICIES
+from maichart.levare.family import CONTINUOUS_FAMILIES, LEVARE_FAMILIES
 
 
 @dataclass
@@ -46,13 +47,13 @@ class ComposerV2Config:
     levare_action_selection: bool = False
     levare_phrase_codes: bool = False
     def __post_init__(self):
-        if type(self.levare_phrase_codes) is not bool or self.levare_phrase_codes and self.family != 'levare_v1':
+        if type(self.levare_phrase_codes) is not bool or self.levare_phrase_codes and self.family not in LEVARE_FAMILIES:
             raise ValueError('Unlabelled phrase codes require Levare')
         if type(self.levare_action_selection) is not bool or self.levare_action_selection and not self.levare_action_grounding:
             raise ValueError('Acoustic action selection requires grounded Levare actions')
-        if type(self.levare_action_grounding) is not bool or self.levare_action_grounding and self.family != 'levare_v1':
+        if type(self.levare_action_grounding) is not bool or self.levare_action_grounding and self.family not in LEVARE_FAMILIES:
             raise ValueError('Action grounding requires Levare')
-        if self.family not in ('chart_composer_v2','levare_v1') or self.family == 'levare_v1' and self.sequence_policy != 'continuous_events_v1':
+        if self.family not in CONTINUOUS_FAMILIES or self.family in LEVARE_FAMILIES and self.sequence_policy != 'continuous_events_v1':
             raise ValueError('Invalid model family or sequence policy')
         from .hand_plan import CHOICES as HAND_PLANS
         if self.hand_plan_policy not in HAND_PLANS[1:] or (self.hand_plan_policy!='off' and self.sequence_policy!='continuous_events_v1'):
@@ -751,8 +752,15 @@ class ComposerV2(nn.Module):
         weight=self.token_weight() if structured else self.embedding.weight
         x=(F.embedding(value,weight,padding_idx=self.codec.pad_id) if structured else self.embedding(value))*math.sqrt(self.config.d_model)
         x=x+index_position+music['beat_position']
-        if self.config.family == 'levare_v1':
+        group_action = None
+        if self.config.family in LEVARE_FAMILIES:
             x = self.read_intentions(x, beats, batch, cache, start)
+            if hasattr(self, 'levare_group'):
+                signal = self.group_signal(batch, cache, start, x.size(1))
+                if signal is not None:
+                    strength = float(batch.get('intent_strength', 1.))
+                    x = x + strength * signal[..., :x.size(-1)].to(x.dtype)
+                    group_action = signal[..., x.size(-1):]
         writing_tiles=None
         if hasattr(self,'paired_music'):
             x=x+music['paired']
@@ -834,7 +842,7 @@ class ComposerV2(nn.Module):
         else:
             state.pop('cuda_graph_tail',None)
             beat_geometry = None
-            if self.training and self.config.family == 'levare_v1' and isinstance(groups, tuple):
+            if self.training and self.config.family in LEVARE_FAMILIES and isinstance(groups, tuple):
                 # All layers read the same audio positions on this draft. Only
                 # their learned beat penalties differ. Edited prefixes get a new grid.
                 tiles, indices, _ = groups
@@ -909,6 +917,8 @@ class ComposerV2(nn.Module):
                 logits=logits+hand_bias[button_queries].index_select(-1,self.hand_plan.buttons).to(logits.dtype)
             if rim_features is not None:
                 logits=logits+self.spatial_history.rim_bias(queried,rim_features[button_queries]).to(logits.dtype)
+            if group_action is not None:
+                logits = logits + strength * group_action[button_queries][..., :8].to(logits.dtype)
             if intent_plan is not None and intent_plan.strength > 0.:
                 residual, strength = self.intent.residual(normalized, value, beats,
                     weight.index_select(0, self.rim_button_ids), intent_plan)
@@ -924,6 +934,14 @@ class ComposerV2(nn.Module):
             return tensor.flatten(0,1).index_select(0,loss_positions)
         projected = score_rows(normalized)
         logits=F.linear(projected,weight,self.output_bias)
+        if group_action is not None:
+            actions = score_rows(group_action)
+            tap = score_rows(value).eq(self.group_tap_id)
+            # A Slide's intermediate and end pads must never receive a Tap
+            # movement preference. Shape and type have separate columns.
+            moves = actions[..., :8] * tap[..., None]
+            changes = torch.cat((moves, actions[..., 8:]), -1).index_select(-1, self.group_columns)
+            logits.index_add_(-1, self.group_components, (strength * changes).to(logits.dtype))
         if hand_bias is not None:
             logits.index_add_(-1,self.hand_plan.ids,score_rows(hand_bias).index_select(-1,self.hand_plan.columns).to(logits.dtype))
         if rim_features is not None:
@@ -1085,7 +1103,7 @@ class ComposerV2(nn.Module):
 
 
 def build_model(config, codec):
-    if config.family == 'levare_v1':
+    if config.family in LEVARE_FAMILIES:
         from maichart.levare.model import Levare
         return Levare(config, codec)
     return ComposerV2(config, codec)

@@ -5,7 +5,7 @@ Checkpoint configuration remains authoritative for loading and exact resume.
 
 import math
 
-from maichart.levare.family import PHRASE_SCOPES
+from maichart.levare.family import LEVARE_FAMILIES, LEVARE_V2_FAMILY, PHRASE_SCOPES
 
 PROFILE = 'composer_v2_phrase_music_20261109'
 DEFAULT_TEMPO_DETECTION = 'auto_local'
@@ -40,6 +40,41 @@ FUTURE_CONFIGURATION_TRAIN_VIEW_FRACTION = .25
 FINETUNE_SCOPE_CHOICES = ('auto', 'all', 'music_reading', 'intent_only', 'levare_selection', *PHRASE_SCOPES)
 
 
+def resolve_levare_options(payload, family, mode):
+    """Resolve the same learning switches in the workbench, preflight and trainer."""
+    if family not in LEVARE_FAMILIES:
+        return payload
+    if payload.get('intent_policy', 'auto') not in ('auto', 'off'):
+        raise ValueError('Levare 已集成全曲构思学习')
+    scope = payload.get('finetune_scope', 'auto')
+    if scope == 'intent_only':
+        raise ValueError('Levare 请使用全参数、音乐读取连接或分段构思微调')
+    if family == LEVARE_V2_FAMILY and scope in PHRASE_SCOPES:
+        raise ValueError('Levare v2 联合学习配置组，请选择全部参数。旧构思专项适用于 Levare v1。')
+    resolved = dict(payload, intent_policy='off', timing_recovery='off')
+    # Exact resume and frozen scopes must inherit every supported parent option.
+    if mode != 'fresh' and not (family == LEVARE_V2_FAMILY and mode == 'finetune' and scope in ('auto', 'all')):
+        return resolved
+    policies = dict(
+        future_configuration_policy=BOUNDARY_WRITING,
+        spatial_policy='disk_geometry_v1',
+        hand_plan_policy='contact_memory_v2',
+        music_context='song_paired_v2',
+        rhythm_structure='aligned_rhythm_v2',
+        onset_readout='phase_audio_v1',
+    )
+    if family == LEVARE_V2_FAMILY:
+        policies.update(intensity_curve='rate_curve_enhanced_v1',
+                        slide_route_learning='route_mix_v1',
+                        musical_relation_policy=MUSICAL_RELATION_POLICY)
+        if resolved.get('future_configuration_policy', 'auto') not in ('auto', *MOTION_WRITING_POLICIES):
+            policies['spatial_policy'] = 'off'
+    for key, value in policies.items():
+        if resolved.get(key, 'auto') == 'auto':
+            resolved[key] = value
+    return resolved
+
+
 def configuration_view_fraction(policy):
     if policy in AUDIO_WRITING_POLICIES:
         return 1.
@@ -66,7 +101,7 @@ def resolve_musical_context(requested, probability=None, *, sequence_policy,
         probability = saved_probability if resume else MUSICAL_CONTEXT_PROBABILITY
     if isinstance(probability, bool) or not isinstance(probability, (int, float)) or not 0 <= probability <= 1:
         raise ValueError('音乐独立练习比例须在 0 至 1 之间')
-    if family == 'levare_v1':
+    if family in LEVARE_FAMILIES:
         # Levare uses its integrated planner. Disabled Composer augmentation
         # is omitted from the saved contract, but its effective CLI value is 0.
         if resume and (saved_policy != 'off' or policy != saved_policy):
@@ -80,7 +115,7 @@ def resolve_musical_context(requested, probability=None, *, sequence_policy,
 
 
 def resolve_auxiliary_policy(requested, value, *, feature, choices, default,
-                             sequence_policy, saved_config, resume):
+                             sequence_policy, saved_config, resume, scope=None):
     """Resolve an optional continuous-event training feature."""
     if requested not in choices:
         raise ValueError(f'Unknown {feature} policy')
@@ -91,7 +126,10 @@ def resolve_auxiliary_policy(requested, value, *, feature, choices, default,
     policy = requested
     if policy == 'auto':
         policy = saved_policy if resume else choices[-1] if continuous else 'off'
-        if feature == 'future_configuration' and saved_policy in MOTION_WRITING_POLICIES:
+        # Reading-only fine-tuning of an old ordered head must not silently
+        # replace it with a larger writer in the estimator or the trainer.
+        if feature == 'future_configuration' and (saved_policy in MOTION_WRITING_POLICIES or
+                (scope == 'music_reading' and saved_policy == 'ordered_future_v1')):
             policy = saved_policy
     if policy not in choices[1:]:
         raise ValueError(f'Unknown saved {feature} policy')
@@ -123,7 +161,7 @@ def resolve_finetune_scope(requested, parent_contract, *, resume, initialized,
         scope = 'intent_only'
     if scope not in FINETUNE_SCOPE_CHOICES[1:]:
         raise ValueError('Unknown saved fine-tuning scope')
-    if scope in ('levare_selection', *PHRASE_SCOPES) and (family != 'levare_v1' or not (initialized or resume)):
+    if scope in ('levare_selection', *PHRASE_SCOPES) and (family not in LEVARE_FAMILIES or not (initialized or resume)):
         raise ValueError('仅训练构思选择需要从 Levare 检查点微调或续训')
     if resume and scope != saved:
         raise ValueError('Changing fine-tuning scope requires --init-checkpoint in a new directory')

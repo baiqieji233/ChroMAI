@@ -16,6 +16,7 @@ from maichart.event_timing import EventPoint, EventTempo
 from maichart.tempo_clock import TempoClock
 from .song_package import write_generated_chart
 from maichart.composer.guard import EventGuard
+from maichart.levare.family import CONTINUOUS_FAMILIES, LEVARE_FAMILIES, LEVARE_V2_FAMILY
 from .checkpoint import read, inspect_payload
 from .codec import ComponentCodec
 from .codec import explicit_note_atoms, render_atom
@@ -29,7 +30,7 @@ def parser():
     from .defaults import GENERATION_DEFAULTS
     from .tempo import read_tempo_map_argument
     result = argparse.ArgumentParser(description=__doc__)
-    result.add_argument("--family", choices=("chart_composer_v2","levare_v1"))
+    result.add_argument("--family", choices=CONTINUOUS_FAMILIES)
     for name in ('checkpoint', 'audio', 'output'):
         result.add_argument('--' + name, required=True)
     result.add_argument('--song-package', action='store_true', help='Export a playable maidata.txt and track audio, preserving a custom output name')
@@ -73,6 +74,8 @@ def parser():
     result.add_argument('--touch-cohold-radius',type=float,default=GENERATION_DEFAULTS['touch_cohold_radius'],
         help='Single-hand palm/forearm co-hold span radius in MiaCode layout coordinates')
     from .forward_feasibility import FORWARD_POLICIES
+    result.add_argument('--strict-inner', choices=('off', 'report', 'enforce'), default='off',
+                        help='严格内无检查。可只记录或拦截在起滑前已被其他音符提前完成的轨迹。')
     result.add_argument('--forward-feasibility',choices=FORWARD_POLICIES,default=GENERATION_DEFAULTS['forward_feasibility'],
         help='Bidirectional token-level physical & lookahead guard for continuous-event generation')
     result.add_argument('--forward-tap-on-slide-ms',type=float,default=GENERATION_DEFAULTS['forward_tap_on_slide_ms'],
@@ -89,7 +92,7 @@ def parser():
     result.add_argument('--phrase-rank-policy', choices=('auto',*RANK_POLICIES), default='auto',
         help='auto: music_flow_v1 on continuous models and comfort_v1 on window models; music_flow_v1 compares selected attacks and relative accents; music_plan_v1 also compares predicted local motions')
     result.add_argument('--intent-mode', choices=('auto', 'off', 'learned'), default='auto',
-        help='Use the original intent behavior, disable it, or enable trained Levare unlabelled phrase codes')
+        help='自动使用检查点的构思能力。Levare v2 自动读取已训练的配置组。learned 仅用于已完成两步专项微调的 Levare v1。')
     result.add_argument('--intent-strength', type=float, default=1.,
         help='Scale checkpoint phrase-intent feedback between zero and one')
     result.add_argument('--intent-temperature', type=float, help='Levare intent variation, independent of note sampling (0–2)')
@@ -427,6 +430,20 @@ def _sampling_policy(args):
         greedy_policy='single_deterministic_attempt_no_redundant_rollbacks')
 
 
+def validate_intent_options(args, inspected):
+    temperature, top_p = getattr(args, 'intent_temperature', None), getattr(args, 'intent_top_p', None)
+    if temperature is not None or top_p is not None:
+        from maichart.levare.phrase_codes import validate_sampling
+        validate_sampling(temperature, top_p)
+        if inspected['family'] not in LEVARE_FAMILIES:
+            raise ValueError('构思采样温度和 Top-p 仅适用于 Levare。')
+    if getattr(args, 'intent_mode', 'auto') == 'learned':
+        if inspected['family'] == LEVARE_V2_FAMILY:
+            raise ValueError('Levare v2 使用自动配置组。旧自由构思只适用于 Levare v1。')
+        if not inspected['generation_capabilities']['levare_phrase_codes']:
+            raise ValueError('此检查点尚未完成「学整段写法」和「听歌选写法」两步微调。')
+
+
 @torch.inference_mode()
 def generate(args, *, model_override=None, payload_override=None, audio_store_override=None, prepared_override=None):
     from .generation_progress import get_progress
@@ -474,15 +491,7 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
         raise ValueError('生成时选择的模型族与检查点不同')
     if not inspected['can_generate']:
         raise ValueError(inspected['error'])
-    temperature, top_p = getattr(args, 'intent_temperature', None), getattr(args, 'intent_top_p', None)
-    if temperature is not None or top_p is not None:
-        from maichart.levare.phrase_codes import validate_sampling
-        validate_sampling(temperature, top_p)
-        if inspected['family'] != 'levare_v1':
-            raise ValueError('构思采样温度和 Top-p 仅适用于 Levare。')
-    if (getattr(args, 'intent_mode', 'auto') == 'learned'
-            and not inspected['generation_capabilities']['levare_phrase_codes']):
-        raise ValueError('此检查点尚未完成「学整段写法」和「听歌选写法」两步微调。')
+    validate_intent_options(args, inspected)
     checkpoint_info=dict(path=str(Path(args.checkpoint).resolve()),optimizer_steps=inspected['optimizer_steps'],
         epoch=inspected['epoch'],inference_only=inspected['inference_only'],family=inspected['family'])
     if digest is not None:checkpoint_info['sha256']=digest
@@ -650,6 +659,7 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
         index += 1
     from .tail_guard import cleanup
     points,tail_report=cleanup(points,tempo,first,guard)
+    strict_report = guard.strict_inner_report(points)
     # Remove unused future tempo directives outside the authored audio extent.
     output_tempo = [change for change in tempo if change.beat <= end]
     export_end = Fraction(math.ceil(end * config.ticks_per_beat), config.ticks_per_beat)
@@ -666,7 +676,7 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
         first=first, end_beat=export_end, title=chart_meta['title'],
         artist=chart_meta['artist'], designer=chart_meta['designer'],
         difficulty=chart_meta['difficulty'], level=chart_meta['level_label'], strict_notes=False, explicit_taps=True)
-    metadata = dict(family='chart_composer_v2', checkpoint=str(Path(args.checkpoint).resolve()),
+    metadata = dict(family=config.family, checkpoint=str(Path(args.checkpoint).resolve()), strict_inner=strict_report,
         checkpoint_info=checkpoint_info,cpu_runtime=args.cpu_runtime,
         acceleration=getattr(getattr(model,'_decoder_runtime',None),'report',None),
         audio=str(audio_path), output=str(output), seed=args.seed, level=args.level,

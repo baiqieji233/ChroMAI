@@ -6,13 +6,13 @@ from enum import Enum
 from typing import Any
 
 from maichart.generation.music_plan import MUSIC_STRUCTURE_V3_PROFILE, PLAN_DIM
+from maichart.levare.family import LEVARE_V1_FAMILY, LEVARE_V2_FAMILY, LEVARE_SCHEMAS
 
 
 COMPOSER_V2_FAMILY = "chart_composer_v2"
-LEVARE_V1_FAMILY = "levare_v1"
 COMPOSER_V2_SCHEMAS = {
     COMPOSER_V2_FAMILY: "maichart-composer-v2-checkpoint-v1",
-    LEVARE_V1_FAMILY: "maichart-levare-v1-checkpoint-v1",
+    **LEVARE_SCHEMAS,
 }
 EVENT_CHECKPOINT_SCHEMA = "maichart-event-generator-checkpoint-v1"
 STREAM_CHECKPOINT_SCHEMA = "maichart-chart-stream-checkpoint-v1"
@@ -51,6 +51,7 @@ class ModelFamily(Enum):
     CHART_COMPOSER_V1 = "chart_composer_v1"
     CHART_COMPOSER_V2 = COMPOSER_V2_FAMILY
     LEVARE_V1 = LEVARE_V1_FAMILY
+    LEVARE_V2 = LEVARE_V2_FAMILY
     # Deprecated compatibility alias. Capability is determined from checkpoint
     # contents, never from a separate "extended" family label.
     EVENT_CTX_V1_EXTENDED = "event_ctx_v1"
@@ -66,7 +67,7 @@ def checkpoint_capabilities(checkpoint_data: dict[str, Any]) -> dict[str, Any]:
                         fine_note_strength=False, local_onset_guidance=False,
                         conflict_detection=False, conflict_repair=False,
                         structured_event_generation=valid,
-                        levare_review=valid and family == LEVARE_V1_FAMILY)
+                        levare_review=valid and family in LEVARE_SCHEMAS)
     if checkpoint_data.get('schema') in COMPOSER_CHECKPOINT_SCHEMAS:
         schema = checkpoint_data.get('schema')
         valid = (schema == 'maichart-chart-composer-checkpoint-v2'
@@ -321,7 +322,7 @@ class FeatureSupport:
             "rhythm_bias": False,
             "fine_note_strength": False,
             "local_onset_guidance": False,
-            "structured_event_generation": model_family in {ModelFamily.CHART_COMPOSER_V1, ModelFamily.LEVARE_V1},
+            "structured_event_generation": model_family in {ModelFamily.CHART_COMPOSER_V1, ModelFamily.LEVARE_V1, ModelFamily.LEVARE_V2},
         }
 
 

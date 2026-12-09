@@ -15,6 +15,8 @@ import tempfile
 import time
 from unittest.mock import patch
 
+from maichart.levare.family import CONTINUOUS_FAMILIES
+
 
 def file_sha256(path):
     digest = hashlib.sha256()
@@ -43,7 +45,8 @@ def stable_checkpoint(path):
         raise ValueError(inspection['error'])
     return payload, dict(path=str(path), sha256=copied, sha256_before=before, sha256_after=after,
                          stable_snapshot=True,epoch=inspection.get('epoch'),optimizer_steps=inspection.get('optimizer_steps'),
-                         model_family=inspection['family'])
+                         model_family=inspection['family'],
+                         configuration_groups=inspection['generation_capabilities']['configuration_groups'])
 
 
 def overlap_audit(manifest, training_manifests):
@@ -89,7 +92,7 @@ def audio_macro_summary(per_song):
     return result
 
 
-def timing_rollout(model, dataset, song, begin):
+def timing_rollout(model, dataset, song, begin, *, group_ready=None):
     """Sample only the absolute time grammar; never decode note actions."""
     import torch
     from .stream_generate import EventSampler
@@ -106,8 +109,13 @@ def timing_rollout(model, dataset, song, begin):
     try:
         # EventSampler builds training=False with exactly this committed prefix;
         # build_stream reconstructs sustain from prefix, never song.sustain.
+        options = {}
+        if hasattr(model, 'levare_group'):
+            if group_ready is None:
+                group_ready = int(model.levare_group.updates) > 0
+            options['intent_options'] = {'group_ready': group_ready}
         sampler = EventSampler(model, dataset, song, prefix, torch.device('cpu'),
-                               torch.Generator(device='cpu').manual_seed(0), args)
+                               torch.Generator(device='cpu').manual_seed(0), args, **options)
         for _ in range(model.config.max_tokens // 2):
             allowed = codec.time_choices(tokens, after, song.end_beat)
             token = sampler.next(tokens, allowed)
@@ -189,6 +197,10 @@ def teacher_forced(args):
     # Parsing is permitted, but evaluation must not populate any persistent chart cache.
     with patch('maichart.composer_v2.chart_cache.ChartCache.save', return_value=None):
         dataset = dataset_type(family)(args.manifest, **options)
+    # Audio is read from the prepared store below. Keep derived Levare
+    # evidence and configuration groups in memory during read-only evaluation.
+    if getattr(dataset, 'levare_stream', False):
+        dataset.cache_dir = None
     for song in dataset.songs:
         song.audio = store.load(song.audio_path)  # No prepare/build/fallback.
         duration = song.audio.duration_sec
@@ -221,6 +233,8 @@ def teacher_forced(args):
                     ended=end == len(song.points), training=True,
                     reference_start=dataset._reference_argument(index), _prefix_end=begin)
                 batch = collate_stream([item])
+                if hasattr(model, 'levare_group'):
+                    batch['group_ready'] = checkpoint['configuration_groups']
                 if probe_enabled:
                     from .writing_probe import compare as compare_writing
                     logits, errors, execution = compare_writing(model,dataset,song,song_index,item,batch)
@@ -277,7 +291,8 @@ def teacher_forced(args):
                     approved = bool(active[0][phase_positions][0]) if bool(phase_positions.any()) else not song.points
                     if approved:
                         rollouts.append(dict(window_index=index, song_id=song.song_id, source=str(song.source_path),
-                            begin_event=begin, **timing_rollout(model, dataset, song, begin)))
+                            begin_event=begin, **timing_rollout(model, dataset, song, begin,
+                                group_ready=checkpoint['configuration_groups'])))
                     else:
                         rollouts.append(dict(window_index=index, source=str(song.source_path), begin_event=begin,
                                              status='not_measured', reason='true_next_phase_has_zero_supervision_weight'))
@@ -427,7 +442,7 @@ def build_parser():
     sub = parser.add_subparsers(dest='command', required=True)
     teacher = sub.add_parser('teacher-forced')
     teacher.add_argument('--checkpoint', required=True)
-    teacher.add_argument('--family', choices=('chart_composer_v2', 'levare_v1'))
+    teacher.add_argument('--family', choices=CONTINUOUS_FAMILIES)
     teacher.add_argument('--manifest', required=True)
     teacher.add_argument('--cache-dir', default='cache/chart_composer_v2')
     teacher.add_argument('--training-manifest', action='append', default=[])

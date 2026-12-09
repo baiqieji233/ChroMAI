@@ -8,7 +8,9 @@ from pathlib import Path
 import tempfile
 import time
 import torch
-from maichart.levare.family import PHRASE_SCOPES
+from maichart.levare.family import (
+    CONTINUOUS_FAMILIES, LEVARE_FAMILIES, LEVARE_SCHEMAS, LEVARE_V2_FAMILY, PHRASE_SCOPES,
+)
 from .codec import ComponentCodec
 from . import hand_plan, intent_policy, spatial_policy
 from .conditions import LEVEL_ONLY,RADAR_STYLE,condition_contract,policy_from_config
@@ -22,8 +24,8 @@ FAMILY="chart_composer_v2"
 SCHEMA="maichart-composer-v2-checkpoint-v1"
 
 def schema_for(family):
-    if family == 'levare_v1':
-        return 'maichart-levare-v1-checkpoint-v1'
+    if family in LEVARE_FAMILIES:
+        return LEVARE_SCHEMAS[family]
     if family == FAMILY:
         return SCHEMA
     raise ValueError('Unknown checkpoint family')
@@ -74,7 +76,7 @@ def save_epoch_snapshot(last_path, epoch, interval):
     if interval <= 0 or epoch <= 0 or epoch % interval:
         return None
     last_path = Path(last_path)
-    prefix = "levare_v1" if last_path.name == "levare_v1_last.pt" else "composer_v2"
+    prefix = next((f for f in LEVARE_FAMILIES if last_path.name == f"{f}_last.pt"), "composer_v2")
     target = last_path.with_name(f"{prefix}_epoch_{epoch:03d}.pt")
     descriptor, temporary = tempfile.mkstemp(prefix=target.name+".", suffix=".tmp", dir=target.parent)
     try:
@@ -88,11 +90,39 @@ def save_epoch_snapshot(last_path, epoch, interval):
     return target
 
 
+def _group_updates(family, model_fields, weights, errors):
+    """Reject a renamed v1 payload or an incomplete v2 export before generation."""
+    supplied = {k.removeprefix('levare_group.'): v for k, v in weights.items()
+                if isinstance(k, str) and k.startswith('levare_group.')}
+    if family != LEVARE_V2_FAMILY:
+        if supplied:
+            errors.append('配置组权重与所声明的模型族不符')
+        return 0
+    width = model_fields.get('d_model')
+    if type(width) is not int or width <= 0 or not supplied:
+        errors.append('Levare v2 缺少配置组权重或模型宽度无效')
+        return 0
+    from maichart.levare.groups import ConfigurationGroups
+    with torch.device('meta'):
+        expected = ConfigurationGroups(width).state_dict()
+    if supplied.keys() != expected.keys() or any(
+        not isinstance(supplied[k], torch.Tensor) or supplied[k].shape != v.shape
+        for k, v in expected.items()
+    ):
+        errors.append('Levare v2 配置组权重缺失或尺寸不符')
+        return 0
+    counter = supplied['updates']
+    if counter.dtype != torch.long or counter.device.type == 'meta' or int(counter) < 0:
+        errors.append('Levare v2 配置组更新计数无效')
+        return 0
+    return int(counter)
+
+
 def inspect_payload(payload):
     errors=[]
     family = payload.get('family')
-    if family not in (FAMILY,'levare_v1') or payload.get("schema")!=schema_for(family): errors.append("独立 Composer v2 checkpoint schema 不匹配")
-    if family not in (FAMILY,'levare_v1'): errors.append("checkpoint 不属于 chart_composer_v2，不能加载 Composer v1 权重")
+    if family not in CONTINUOUS_FAMILIES or payload.get("schema")!=schema_for(family):
+        errors.append("检查点格式与模型族不匹配，请选择 Composer v2、Levare v1 或 Levare v2 权重")
     config=payload.get("model_config") or payload.get("config")
     if not isinstance(config,dict): errors.append("缺少模型配置")
     training = payload.get('training_contract')
@@ -101,7 +131,7 @@ def inspect_payload(payload):
     model_fields = config if isinstance(config, dict) else {}
     if model_fields.get('family', FAMILY) != family:
         errors.append('模型权重与配置的模型族不一致')
-    if family == 'levare_v1' and (not {'levare_codes.weight','levare_preference_score.weight','levare_human_evidence'}.issubset(
+    if family in LEVARE_FAMILIES and (not {'levare_codes.weight','levare_preference_score.weight','levare_human_evidence'}.issubset(
             payload.get('model_state_dict') or {}) or model_fields.get('sequence_policy') != 'continuous_events_v1'):
         errors.append('缺少 Levare 构思权重或连续事件配置')
     continuous = model_fields.get('sequence_policy') == 'continuous_events_v1'
@@ -110,8 +140,9 @@ def inspect_payload(payload):
             or isinstance(training, dict) and saved_training.get('intent_policy', 'off') != intent):
         errors.append('编排构思设置与模型或训练合同不一致')
     weights = payload.get('model_state_dict')
+    group_updates = _group_updates(family, model_fields, weights if isinstance(weights, dict) else {}, errors)
     phrase_writer = phrase_selector = False
-    if isinstance(weights, dict) and family == 'levare_v1':
+    if isinstance(weights, dict) and family in LEVARE_FAMILIES:
         grounded = model_fields.get('levare_action_grounding', False)
         selection = model_fields.get('levare_action_selection', False)
         if (type(selection) is not bool or selection and not grounded or
@@ -278,6 +309,11 @@ def inspect_payload(payload):
     if resume:
         resume=all(isinstance(state.get(key),int) and state[key]>=0 for key in ("epoch","batch_cursor","optimizer_steps","update_attempts"))
         resume=resume and all(key in payload["rng_state"] for key in ("python","numpy","torch","cuda"))
+        if family == LEVARE_V2_FAMILY:
+            levare = saved_training.get('levare')
+            resume = (resume and isinstance(levare, dict)
+                      and levare.get('group_policy') == 'configuration_groups_v1'
+                      and type(levare.get('group_horizon')) is int and levare['group_horizon'] > 0)
     return dict(schema=payload.get("schema"),family=payload.get("family"),model_family=payload.get("family"),
         valid=not errors,can_generate=not errors,can_init=not errors,can_train=not errors,can_resume=bool(resume),
         model_config=config or {},config=config or {},args=payload.get("args") or {},
@@ -285,7 +321,9 @@ def inspect_payload(payload):
         training_contract=payload.get("training_contract") or {},
         training_capabilities=dict(musical_relation_policy=relation_policy, musical_relation_fraction=relation_fraction,
             intent_policy=intent, hand_plan_policy=plan,
-            levare_phrase_writer=phrase_writer,
+            levare_phrase_writer=phrase_writer and family != LEVARE_V2_FAMILY,
+            configuration_groups=not errors and family == LEVARE_V2_FAMILY,
+            levare_group_updates=group_updates,
             spatial_policy=spatial,
             future_configuration_policy=future_policy, future_configuration_weight=future_weight,
             future_configuration_train_view_fraction=future_train_view_fraction, finetune_scope=scope),
@@ -298,8 +336,9 @@ def inspect_payload(payload):
         condition_contract=capabilities_contract,
         sequence_policy=model_fields.get('sequence_policy','window_v1'),
         generation_capabilities=dict(component_sequence=True,fine_note_strength=False,local_onset_guidance=False,
-            levare_review=family == 'levare_v1', phrase_intent=family == 'levare_v1' or intent == intent_policy.POLICY,
-            levare_phrase_codes=phrase_selector,
+            levare_review=family in LEVARE_FAMILIES, phrase_intent=family in LEVARE_FAMILIES or intent == intent_policy.POLICY,
+            configuration_groups=not errors and group_updates > 0,
+            levare_phrase_codes=phrase_selector and family != LEVARE_V2_FAMILY,
             local_writing_condition=future_policy in AUDIO_WRITING_POLICIES,
             motion_and_entry_condition=future_policy in MOTION_WRITING_POLICIES,
             intensity_curve=model_fields.get('intensity_policy','off') in CURVE_POLICIES,

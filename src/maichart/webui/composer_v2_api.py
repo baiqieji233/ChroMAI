@@ -9,11 +9,13 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 from maichart.portable_paths import material_path
-from maichart.generation.model_compatibility import COMPOSER_V2_FAMILY, COMPOSER_V2_SCHEMAS, LEVARE_V1_FAMILY
+from maichart.generation.model_compatibility import COMPOSER_V2_FAMILY, COMPOSER_V2_SCHEMAS
 from maichart.composer_v2 import intent_policy, spatial_policy
 from maichart.composer_v2 import hand_plan
 from maichart.composer_v2.training_memory import POLICIES as MEMORY_POLICIES
-from maichart.levare.family import PHRASE_SCOPES, PHRASE_SELECTOR
+from maichart.levare.family import (
+    LEVARE_FAMILIES, LEVARE_V1_FAMILY, LEVARE_V2_FAMILY, PHRASE_SCOPES, PHRASE_SELECTOR,
+)
 from .composer_api import _path, _int, _float, _arg
 
 FAMILY = COMPOSER_V2_FAMILY
@@ -24,7 +26,7 @@ from maichart.composer_v2.defaults import (
     FUTURE_CONFIGURATION_WEIGHT, GENERATION_DEFAULTS, MAX_BATCH_COUNT,
     MUSICAL_CONTEXT_CHOICES, MUSICAL_CONTEXT_PROBABILITY, MUSICAL_RELATION_CHOICES,
     MUSICAL_RELATION_FRACTION, TRAIN_DEFAULTS, resolve_auxiliary_policy,
-    resolve_finetune_scope, resolve_musical_context,
+    resolve_finetune_scope, resolve_musical_context, resolve_levare_options,
 )
 
 def inspection(path):
@@ -36,9 +38,21 @@ def inspection(path):
     result.setdefault("errors", [result["error"]] if result.get("error") else [])
     return result
 
-def _inspect_for_family(path, family):
+def _can_upgrade(source, family, mode):
+    return mode == 'finetune' and source == LEVARE_V1_FAMILY and family == LEVARE_V2_FAMILY
+
+
+def _check_upgrade_scope(scope):
+    if scope not in ('auto', 'all'):
+        raise ValueError('从 Levare v1 升级到 Levare v2 需要选择自动或全部参数微调。')
+
+
+def _inspect_for_family(path, family, *, mode=None):
     result = inspection(path)
-    if result.get("model_family", FAMILY) != family:
+    source = result.get("model_family", FAMILY)
+    if _can_upgrade(source, family, mode):
+        result.update(can_resume=False, can_generate=False, target_family=family)
+    elif source != family:
         reason = f"检查点属于 {result.get('model_family')}，当前选择 {family}"
         result.update(valid=False, can_resume=False, can_init=False, can_train=False,
                       can_generate=False, error=reason, errors=[reason])
@@ -49,7 +63,7 @@ def inspect(handler,payload):
     family = _family(payload)
     path = _path(payload.get("checkpoint") or payload.get("checkpoint_path"), "checkpoint", exists=True)
     try:
-        result = _inspect_for_family(path, family)
+        result = _inspect_for_family(path, family, mode=payload.get("mode"))
     except Exception as exc:
         result = dict(valid=False,model_family=family,path=str(path),error=str(exc),errors=[str(exc)])
     if result.get('can_resume'):
@@ -68,7 +82,7 @@ def _family(payload):
     if family is None:
         return FAMILY
     if not isinstance(family, str) or family not in COMPOSER_V2_SCHEMAS:
-        raise ValueError(f"此接口只接受 {FAMILY} 或 {LEVARE_V1_FAMILY}")
+        raise ValueError(f"此接口接受的模型族为 {', '.join(COMPOSER_V2_SCHEMAS)}")
     return family
 
 def _integer(payload,key,default,minimum=0):
@@ -197,7 +211,8 @@ def _auxiliary_settings(payload, feature, choices, value_name, default, *, seque
         value = _float(payload, value_key, default)
     policy, value = resolve_auxiliary_policy(
         requested, value, feature=feature, choices=choices, default=default,
-        sequence_policy=sequence_policy, saved_config=saved_config or {}, resume=resume)
+        sequence_policy=sequence_policy, saved_config=saved_config or {}, resume=resume,
+        scope=payload.get('finetune_scope'))
     return requested, policy, value
 
 
@@ -214,7 +229,7 @@ def _estimate_model(payload, mode):
     from maichart.composer_v2.train import configure_trainable_parameters, resolve_training_policy
 
     family = _family(payload)
-    payload = _levare_training_options(payload, family, mode) if mode != "generate" else payload
+    payload = resolve_levare_options(payload, family, mode) if mode != "generate" else payload
     saved = None
     if mode == "fresh":
         defaults = {**TRAIN_DEFAULTS, **ENCODER_DEFAULTS}
@@ -229,16 +244,19 @@ def _estimate_model(payload, mode):
     else:
         saved = payload.get("model_config")
         if not isinstance(saved, dict):
-            raise ValueError("请先检查 Composer v2 checkpoint")
+            raise ValueError("请先检查所选模型族的权重文件")
         config = ComposerV2Config.from_dict(saved)
-        if config.family != family:
+        if _can_upgrade(config.family, family, mode):
+            _check_upgrade_scope(payload.get('finetune_scope', 'auto'))
+            config = replace(config, family=family)
+        elif config.family != family:
             raise ValueError(f"模型结构与所选模型族 {family} 不符")
 
     intent = config.intent_policy
     scope = 'all'
     backbone = {}
     if mode != 'generate':
-        if family == 'levare_v1' and mode != 'resume':
+        if family in LEVARE_FAMILIES and mode != 'resume':
             config = replace(config, levare_action_grounding=True, levare_action_selection=True)
         hand = hand_plan.resolve(payload.get('hand_plan_policy','auto'), saved=saved, resume=mode=='resume')
         config = replace(config, hand_plan_policy=hand)
@@ -306,7 +324,7 @@ def _estimate_model(payload, mode):
         return total
 
     parameters = count(False)
-    trainable = count(True) if scope != 'all' else parameters
+    trainable = count(True)
     return config, vocab_size, parameters, trainable
 
 
@@ -342,6 +360,7 @@ def estimate_resources(handler, payload):
         refresh_events = _integer(payload, 'refresh_events', config.refresh_events, minimum=1)
         requested = dict(
             requested_device=contract.get('device_type', device) if device == 'auto' else device,
+            train_encoders=(contract.get('finetune_scope') if mode == 'resume' else payload.get('finetune_scope')) in (None, 'auto', 'all'),
             preference_training=bool(payload.get('levare_preferences') or
                                      (contract.get('levare') or {}).get('preference_identity')),
             requested_precision=contract.get('precision', precision) if precision == 'auto' else precision,
@@ -426,28 +445,6 @@ def start_chartgate_setup(handler,payload,*,runtime):
     return _start(handler,runtime,'composer_v2_chartgate_setup',args,settings,[])
 
 
-def _levare_training_options(payload, family, mode):
-    if family != LEVARE_V1_FAMILY:
-        return payload
-    if payload.get("intent_policy", "auto") not in ("auto", "off"):
-        raise ValueError("Levare v1 已集成全曲构思学习")
-    if payload.get("finetune_scope") == "intent_only":
-        raise ValueError("Levare v1 的微调范围请选择「全部参数」或「音乐读取连接」")
-    payload = {**payload, "intent_policy": "off"}
-    if mode == "fresh":
-        for key, value in {
-            "future_configuration_policy": "audio_writing_v4",
-            "spatial_policy": "disk_geometry_v1",
-            "hand_plan_policy": "contact_memory_v2",
-            "music_context": "song_paired_v2",
-            "rhythm_structure": "aligned_rhythm_v2",
-            "onset_readout": "phase_audio_v1",
-        }.items():
-            if payload.get(key, "auto") == "auto":
-                payload[key] = value
-    return payload
-
-
 def start_train(handler,payload,*,runtime):
     from maichart.composer_v2.training_output import check_destination, check_resume_work, weight_names
     family = _family(payload)
@@ -455,15 +452,15 @@ def start_train(handler,payload,*,runtime):
     _requested_auto_quality_scope(payload)
     directory=_path(payload.get("checkpoint_dir") or f"checkpoints/{family}","checkpoint_dir")
     mode=_choice(payload,"mode",payload.get("training_mode","fresh"),{"fresh","resume","finetune"})
-    payload = _levare_training_options(payload, family, mode)
-    if payload.get('activation_checkpointing') == 'auxiliary' and family != LEVARE_V1_FAMILY:
+    payload = resolve_levare_options(payload, family, mode)
+    if payload.get('activation_checkpointing') == 'auxiliary' and family not in LEVARE_FAMILIES:
         raise ValueError('仅重算额外写谱只适用于 Levare')
     preferences = payload.get("levare_preferences")
     if preferences is not None and not isinstance(preferences, str):
         raise ValueError("真人候选对照文件路径必须是文本")
     if preferences and preferences.strip():
-        if family != LEVARE_V1_FAMILY:
-            raise ValueError("真人候选对照训练需要 Levare v1")
+        if family not in LEVARE_FAMILIES:
+            raise ValueError("真人候选对照训练需要 Levare")
         preferences = _path(preferences.strip(), "真人候选对照文件", exists=True)
         if not preferences.is_file() or preferences.suffix.lower() not in {".json", ".jsonl"}:
             raise ValueError("请选择 JSON 或 JSONL 真人候选对照文件")
@@ -473,9 +470,11 @@ def start_train(handler,payload,*,runtime):
     scoped_resume=None
     if mode!="fresh":
         parent=_path(payload.get("resume") or payload.get("init_checkpoint") or payload.get("training_checkpoint") or payload.get("checkpoint"),"checkpoint",exists=True)
-        checked=_inspect_for_family(parent, family)
+        checked=_inspect_for_family(parent, family, mode=mode)
+        if checked.get('target_family') == LEVARE_V2_FAMILY:
+            _check_upgrade_scope(payload.get('finetune_scope', 'auto'))
         if not checked.get("valid") or not checked.get("can_resume" if mode=="resume" else "can_init",False):
-            raise ValueError("Composer v2 checkpoint 不支持当前训练方式："+str(checked.get("error") or checked.get("errors")))
+            raise ValueError("检查点不支持当前训练方式。"+str(checked.get("error") or checked.get("errors")))
         if mode=="resume":
             saved_args=checked.get("args") or {}
             payload={**{key:value for key,value in saved_args.items() if key in TRAIN_DEFAULTS},**payload}
@@ -572,7 +571,7 @@ def start_train(handler,payload,*,runtime):
     manifest=_path(payload.get("manifest"),"manifest",exists=True)
     cache=_path(payload.get("cache_dir") or "cache/chart_composer_v2","cache_dir")
     args=["-m","maichart.composer_v2.train","--manifest",str(manifest),"--checkpoint-dir",str(directory),"--cache-dir",str(cache)]
-    if family == LEVARE_V1_FAMILY:
+    if family in LEVARE_FAMILIES:
         _arg(args, "--family", family)
     _arg(args, '--musical-context', musical_context)
     _arg(args, '--musical-context-probability', musical_probability)
@@ -820,7 +819,8 @@ def start_train(handler,payload,*,runtime):
         raise ValueError("未知 Composer v2 condition_policy")
     _arg(args, "--condition-policy", condition_policy)
     settings["condition_policy"] = condition_policy
-    return _start(handler,runtime,"composer_v2_train",args,settings,[directory/name for name in weight_names(family)],directory)
+    paths = [directory / name for name in (*weight_names(family), "dataset_audit.json")]
+    return _start(handler, runtime, "composer_v2_train", args, settings, paths, directory)
 
 def start_generate(handler,payload,*,runtime):
     args,settings,paths = prepare_generation(payload,runtime=runtime)
@@ -839,7 +839,7 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
         checked = inspections.get(key)
         if checked is None:
             checked = inspections[key] = _inspect_for_family(checkpoint, family)
-    if not checked.get("valid"): raise ValueError("Composer v2 checkpoint 不可用："+str(checked.get("error") or checked.get("errors")))
+    if not checked.get("valid"): raise ValueError("检查点不可用。"+str(checked.get("error") or checked.get("errors")))
     condition = payload.get("condition")
     if condition is None: condition = {}
     if not isinstance(condition, dict): raise ValueError("condition 必须是 JSON 对象")
@@ -861,11 +861,13 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
     audio=_path(payload.get("audio"),"audio",exists=True)
     if not audio.is_file():
         raise ValueError("音频路径必须是文件")
-    output=_path(payload.get("output") or f"outputs/{'levare_v1' if family == LEVARE_V1_FAMILY else 'composer_v2'}/maidata.txt","output")
+    output=_path(payload.get("output") or f"outputs/{family if family in LEVARE_FAMILIES else 'composer_v2'}/maidata.txt","output")
     cache=_path(payload.get("cache_dir") or "cache/chart_composer_v2","cache_dir")
     settings=dict(model_family=family,checkpoint=str(checkpoint),audio=str(audio),output=str(output),cache_dir=str(cache))
     args=["-m","maichart.composer_v2.generate","--family",family,"--song-package"]
     intent_mode = _choice(payload, 'intent_mode', 'auto', ('auto', 'off', 'learned'))
+    if intent_mode == 'learned' and family == LEVARE_V2_FAMILY:
+        raise ValueError('Levare v2 使用自动配置组。旧自由构思只适用于 Levare v1。')
     if intent_mode == 'learned' and not checked.get('generation_capabilities', {}).get('levare_phrase_codes'):
         raise ValueError('此检查点尚未完成「学整段写法」和「听歌选写法」两步微调。')
     settings['intent_mode'] = intent_mode
@@ -880,7 +882,7 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
     sampling_keys = ('intent_temperature', 'intent_top_p')
     if any(payload.get(key) is not None for key in sampling_keys):
         from maichart.levare.phrase_codes import validate_sampling
-        if family != LEVARE_V1_FAMILY or any(isinstance(payload.get(key), bool) for key in sampling_keys):
+        if family not in LEVARE_FAMILIES or any(isinstance(payload.get(key), bool) for key in sampling_keys):
             raise ValueError('构思采样温度和 Top-p 是 Levare 专用的数值设置。')
         overrides = {key: _float(payload, key, None) for key in sampling_keys if payload.get(key) is not None}
         validate_sampling(overrides.get('intent_temperature'), overrides.get('intent_top_p'))
@@ -927,7 +929,7 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
         args.append('--reuse-candidate-phrase')
     _arg(args, "--phrase-search", phrase_search)
     _arg(args, "--phrase-rank-policy", phrase_rank_policy)
-    if family != LEVARE_V1_FAMILY:
+    if family not in LEVARE_FAMILIES:
         phrase_beats=_float(payload,'phrase_beats',GENERATION_DEFAULTS['phrase_beats'],minimum=1.)
         phrase_commit_beats=_float(payload,'phrase_commit_beats',GENERATION_DEFAULTS['phrase_commit_beats'],minimum=0.)
         if isinstance(payload.get('phrase_beats'),bool) or isinstance(payload.get('phrase_commit_beats'),bool):
@@ -944,13 +946,17 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
     settings['downbeat_alignment']=_choice(payload,'downbeat_alignment',GENERATION_DEFAULTS['downbeat_alignment'],{'off','bar_downbeat_v1'})
     for key in ('tempo_detection','tempo_octave_policy','downbeat_alignment'):
         _arg(args,'--'+key.replace('_','-'),settings[key])
+    strict_inner = _choice(payload, 'strict_inner', 'off', ('off', 'report', 'enforce'))
+    settings['strict_inner'] = strict_inner
+    if strict_inner != 'off':
+        _arg(args, '--strict-inner', strict_inner)
     intercept=payload.get('intercept_tap_on_slide',GENERATION_DEFAULTS['intercept_tap_on_slide'])
     if not isinstance(intercept,bool):raise ValueError('拦截Slide撞尾必须是布尔值')
     threshold=_float(payload,'tap_on_slide_threshold_ms',200.,minimum=0)
     if isinstance(payload.get('tap_on_slide_threshold_ms'),bool) or threshold>250:
         raise ValueError('撞尾检测阈值必须为0–250 ms')
     intercept_sht=payload.get('intercept_slide_head_tap',GENERATION_DEFAULTS['intercept_slide_head_tap'])
-    if not isinstance(intercept_sht,bool):raise ValueError('拦截内屏星头提前触发必须是布尔值')
+    if not isinstance(intercept_sht,bool):raise ValueError('拦截起滑处同键抢拍必须是布尔值')
     from maichart.generation.muri.touch_reachability import TOUCH_REACHABILITY_POLICIES
     touch_policy=_choice(payload,'touch_reachability_policy',GENERATION_DEFAULTS['touch_reachability_policy'],set(TOUCH_REACHABILITY_POLICIES))
     touch_radius=_float(payload,'touch_cohold_radius',GENERATION_DEFAULTS['touch_cohold_radius'],minimum=60.)
@@ -963,9 +969,9 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
         raise ValueError('前向禁止撞尾阈值必须为0–250 ms')
     from maichart.composer_v2.self_refine import SELF_REFINE_POLICIES
     self_refine=_choice(payload,'self_refine',GENERATION_DEFAULTS['self_refine'],set(SELF_REFINE_POLICIES))
-    if family == LEVARE_V1_FAMILY:
+    if family in LEVARE_FAMILIES:
         if self_refine != 'off':
-            raise ValueError('Levare v1 使用「生成后检查并改稿」处理完整草稿')
+            raise ValueError('Levare 使用「生成后检查并改稿」处理完整草稿')
         review = payload.get('levare_review', True)
         if not isinstance(review, bool):
             raise ValueError('生成后检查并改稿必须是布尔值')
@@ -973,7 +979,7 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
         if not review:
             args.append('--no-levare-review')
     elif 'levare_review' in payload:
-        raise ValueError('生成后检查并改稿仅适用于 Levare v1')
+        raise ValueError('生成后检查并改稿仅适用于 Levare')
     if checked.get('sequence_policy')=='window_v1' and self_refine!='off':
         raise ValueError('自我精修仅支持连续事件模型')
     settings.update(intercept_tap_on_slide=intercept,tap_on_slide_threshold_ms=threshold,
@@ -987,7 +993,7 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
     _arg(args,'--touch-cohold-radius',touch_radius)
     _arg(args,'--forward-feasibility',forward_policy)
     _arg(args,'--forward-tap-on-slide-ms',forward_tos_ms)
-    if family != LEVARE_V1_FAMILY:
+    if family not in LEVARE_FAMILIES:
         settings['self_refine'] = self_refine
         _arg(args,'--self-refine',self_refine)
     continuous = checked.get('sequence_policy') == 'continuous_events_v1'

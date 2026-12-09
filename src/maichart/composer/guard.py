@@ -1,6 +1,7 @@
 """Transactional checks of new events using the existing MiaCode judge."""
 from __future__ import annotations
 
+from dataclasses import replace
 from fractions import Fraction
 from functools import lru_cache
 from copy import deepcopy
@@ -111,7 +112,7 @@ def _copy_markers(text, bpm):
 class EventGuard:
     _markers = staticmethod(_copy_markers)
 
-    def __init__(self, tempo, first, audio_end, *, min_same_head_sec=.05, intercept_tap_on_slide=False, intercept_slide_head_tap=False, touch_reachability_policy='off', touch_cohold_radius=180.0, touch_layout_policy='legacy_two_heads', physical_policy='legacy'):
+    def __init__(self, tempo, first, audio_end, *, min_same_head_sec=.05, intercept_tap_on_slide=False, intercept_slide_head_tap=False, touch_reachability_policy='off', touch_cohold_radius=180.0, touch_layout_policy='legacy_two_heads', physical_policy='legacy', strict_inner='off'):
         if physical_policy == 'legacy_report_v1':
             physical_policy = 'legacy'
         if physical_policy not in {'legacy','runtime_hard_v2'}:
@@ -147,6 +148,34 @@ class EventGuard:
         self.failure_trials = []
         if physical_policy=='runtime_hard_v2':
             self.config.conflict_kind_modes['SlideTooFast']='enforce'
+        self.configure_strict_inner(strict_inner)
+
+    def configure_strict_inner(self, mode):
+        from maichart.generation.muri.strict_inner import validate_mode
+        self.strict_inner = validate_mode(mode)
+        # In report mode an intermediate candidate must cost and rank exactly
+        # the same as in off mode. Only inspect the retained chart at export.
+        self.config.strict_inner = 'enforce' if mode == 'enforce' else 'off'
+
+    def strict_inner_report(self, points):
+        """Verify the retained draft after any optional rewrites or tail cleanup."""
+        mode = self.strict_inner
+        if mode == 'off' or not points:
+            return dict(mode=mode, confirmed=0, uncertain=0, findings=[])
+        config = replace(self.config, strict_inner=mode)
+        try:
+            result = detect_chart_conflicts(points, self.tempo, self.first, config)
+            if result.coverage.get('parse_errors'):
+                raise RuntimeError('严格内无复核未能解析完整谱面')
+        except (ValueError, RuntimeError) as error:
+            if mode == 'enforce':
+                raise
+            return dict(mode=mode, status='failed', error=str(error),
+                        confirmed=None, uncertain=None, findings=[])
+        report = result.coverage['strict_inner']
+        if mode == 'enforce' and report['confirmed']:
+            raise RuntimeError(f"最终复核仍有 {report['confirmed']} 处确认的严格内无")
+        return report
 
     def enforced(self, issue):
         return enforced_native_hard_conflict(
@@ -163,7 +192,7 @@ class EventGuard:
         the latest 300 ms resets the native judge's accumulated path state.
         """
         cutoff=float(second)-.3
-        if self.physical_policy=='runtime_hard_v2':
+        if self.physical_policy=='runtime_hard_v2' or self.config.strict_inner=='enforce':
             for _,onset,finish,sustained in (self.prefix if rows is None else rows):
                 if sustained and finish>=float(second)-.3:
                     cutoff=min(cutoff,onset-.3)
@@ -227,6 +256,7 @@ class EventGuard:
     def accepts(self, point, *, protect_reported_hard=False):
         self.last_proposal=point
         self.last_conflicts=[]
+        self.last_strict_inner = False
         syntax_error=_event_syntax_error(point.note_text)
         if syntax_error:
             self._reject(syntax_error)
@@ -254,6 +284,8 @@ class EventGuard:
         context = [row[0] for row in active]
         self.checks += 1
         after = detect_chart_conflicts(context + [point], self.tempo, self.first, self.config)
+        if self.strict_inner == 'enforce':
+            self.last_strict_inner = bool(after.coverage['strict_inner']['confirmed'])
         self.last_conflicts = [issue for issue in after.conflicts_detected if self.enforced(issue)]
         self.failure_conflicts=(self.failure_conflicts+self.last_conflicts)[-64:]
         if self.last_conflicts:

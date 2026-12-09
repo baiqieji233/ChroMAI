@@ -237,6 +237,8 @@ def generate_batch(args):
     if not checked['can_generate']:raise ValueError(checked['error'])
     if getattr(args, 'family', None) not in (None, checked['family']):
         raise ValueError('生成时选择的模型族与检查点不同')
+    from .generate import validate_intent_options
+    validate_intent_options(args, checked)
     from .inference_runtime import configure_threads, generation_device
     device = generation_device(args.device, getattr(args, 'inference_backend', 'auto'), torch.cuda.is_available())
     cpu_runtime=configure_threads(args.cpu_threads,device,parallel)
@@ -244,7 +246,8 @@ def generate_batch(args):
         from maichart.webui.startup_check import require_cuda
         require_cuda(torch)
     config=ComposerV2Config.from_dict(checked['model_config'])
-    default_designer = ('ChroMAI Levare' if config.family == 'levare_v1' else
+    default_designer = ('ChroMAI Levare v2' if config.family == 'levare_v2' else
+                        'ChroMAI Levare' if config.family == 'levare_v1' else
                         'Composer v2 continuous' if config.sequence_policy == 'continuous_events_v1' else
                         'Composer v2')
     raw_difficulty=getattr(args,'difficulty',None)

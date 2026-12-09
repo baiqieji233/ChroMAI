@@ -742,7 +742,7 @@ def inspect_training_sources(payload, runtime):
     sequence = "continuous_events_v1"
     if mode != "fresh":
         checkpoint = _path(settings.get("init_checkpoint"), "训练检查点", exists=True)
-        checked = _inspect_for_family(checkpoint, _family(payload))
+        checked = _inspect_for_family(checkpoint, _family(payload), mode=mode)
         if not checked.get("valid") or not checked.get("can_resume" if resume else "can_init"):
             raise ValueError("检查点不支持所选训练方式：" + str(checked.get("errors") or checked.get("error")))
         saved, parent = checked.get("args") or {}, checked.get("training_contract") or {}

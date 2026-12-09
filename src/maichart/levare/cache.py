@@ -21,7 +21,7 @@ def _read_valid(destination, valid):
     return None
 
 
-def read_or_build(root, schema, identity, build, valid):
+def read_or_build(root, schema, identity, build, valid, *, single_writer=False):
     if not root or identity is None:
         return build()
     encoded = json.dumps(identity, sort_keys=True, default=str).encode()
@@ -31,6 +31,17 @@ def read_or_build(root, schema, identity, build, valid):
     cached = _read_valid(destination, valid)
     if cached is not None:
         return cached
+    if single_writer:
+        from maichart.training.reviewed_generation import library_file_lock
+        with library_file_lock(directory / '.build-locks' / digest):
+            cached = _read_valid(destination, valid)
+            if cached is not None:
+                return cached
+            return _publish(directory, destination, build, valid)
+    return _publish(directory, destination, build, valid)
+
+
+def _publish(directory, destination, build, valid):
     arrays = build()
     directory.mkdir(parents=True, exist_ok=True)
     temporary = None

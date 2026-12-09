@@ -4,6 +4,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from maichart.levare.family import CONTINUOUS_FAMILIES
+
 
 def _feedback(output, digest, slot, audio_digest):
     feedback = output.with_name('generation_feedback.json')
@@ -56,7 +58,8 @@ def batch_summary(path):
                         info = json.loads(report.read_text(encoding='utf-8-sig'))
                     except (ValueError,OSError):
                         info = {}
-                    if info.get('seed') == seed and info.get('family') == 'chart_composer_v2':
+                    family = data.get('model_family', 'chart_composer_v2')
+                    if family in CONTINUOUS_FAMILIES and info.get('seed') == seed and info.get('family') == family:
                         result = _feedback(output,item['sha256'],info.get('difficulty',5),
                                            (info.get('audio_identity') or {}).get('audio_sha256'))
         counts[result] += 1

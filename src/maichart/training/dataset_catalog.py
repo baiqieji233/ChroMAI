@@ -14,6 +14,7 @@ import threading
 from pathlib import Path
 from typing import Any
 from maichart.portable_paths import material_path
+from maichart.levare.family import CONTINUOUS_FAMILIES
 
 
 SCHEMA = "maichart-training-manifest-v1"
@@ -259,7 +260,7 @@ def _mechanics_scope(manifests, requested, family):
         raise ValueError("仅练动作的来源必须是训练清单路径列表")
     selected = {Path(value).resolve() for value in requested}
     available = {Path(value).resolve(): str(Path(value).resolve()) for value in manifests}
-    if selected and family not in {"chart_composer_v2", "levare_v1"}:
+    if selected and family not in CONTINUOUS_FAMILIES:
         raise ValueError("按来源练动作仅适用于 Composer v2")
     if selected - available.keys():
         raise ValueError("请先勾选用于练动作的数据集")
@@ -340,7 +341,7 @@ def merge_training_manifests(
             f"{key}: {reference[key]!r} != {contract[key]!r}"
             for key in reference
             if reference[key] != contract[key]
-            and not (model_family in {"song_form_v2", "chart_composer_v2", "levare_v1"}
+            and not (model_family in ("song_form_v2", *CONTINUOUS_FAMILIES)
                      and key in SONG_FORM_V2_IGNORED_AUDIO_CONTRACT_KEYS)
             and (key in {"target_schema", "feature_profile"}
                  or reference[key] is not None and contract[key] is not None)
@@ -992,7 +993,7 @@ def compose_datasets(
     composition_identity = None
     source_versions = None
     if target.suffix.lower() != ".json":
-        if model_family in {"chart_composer_v2", "levare_v1"} and published_root is None:
+        if model_family in CONTINUOUS_FAMILIES and published_root is None:
             source_versions = _composition_source_versions(manifests, model_family, auto_scope)
         identity = hashlib.sha256()
         for value in sorted(manifests, key=str.casefold):
