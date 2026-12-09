@@ -184,13 +184,18 @@ def _budget(limit,workers):
         raise ValueError('手顺缓存谱面数须大于等于 0，并行进程须为 1 至 32')
 
 
-def prepare(dataset, *, limit, workers, progress=None):
+def prepare(dataset, *, limit, workers, progress=None, song_indices=None):
     _budget(limit,workers)
     started = time.perf_counter()
     rev = revision()
     root = Path(dataset.cache_dir) / 'hand_labels' / SCHEMA / rev
     roots = _cache_roots(root)
     selected = _selection(dataset,limit)
+    if song_indices is not None:
+        # Filter after the original selection limit. Never give a previously
+        # unlabelled chart an extra vote in calibration.
+        keep = {id(dataset.songs[i]) for i in song_indices}
+        selected = [[s for s in copies if id(s) in keep] for copies in selected]
     groups = defaultdict(list)
     jobs = {}
     for copies in selected:
@@ -233,6 +238,8 @@ def prepare(dataset, *, limit, workers, progress=None):
     contract = dict(schema=SCHEMA,revision=rev,limit=limit,
                     selection_sha256=hashlib.sha256(''.join(sorted(jobs)).encode()).hexdigest(),
                     labels_sha256=hashlib.sha256(b''.join(label_digests[k] for k in sorted(jobs))).hexdigest())
+    if song_indices is not None:
+        contract['selection_scope'] = 'validation_windows_v1'
     return contract,dict(charts=len(dataset.songs),unique_selected=len(jobs),hits=hits,built=built,
                          no_labels=empty,scored_by_field=scored.tolist(),workers=workers,
                          seconds=round(time.perf_counter()-started,3),cache=str(root))

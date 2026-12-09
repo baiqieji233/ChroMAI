@@ -57,7 +57,8 @@ assert.equal(empty.validationHistory.length, 0);
 const levare = view({status:'completed', result:{
   model_family:'levare_v2',
   composer_v2_stage:'training',
-  composer_v2_checkpoint_validation:{...rows[1],validation_group_choices:[0,42,0]},
+  composer_v2_checkpoint_validation:{...rows[1],validation_group_choices:[0,42,0],
+    validation_group_relations:{slide:{hits:4,total:9},hold:{hits:0,total:0},chord:{total:2}}},
   composer_v2_training_metrics:{...training,levare_group_updates:80,
     levare_losses:{levare_recognition_loss:.32,levare_group_loss:.56}},
   composer_v2_hand_labels:{train:{unique_selected:28,hits:26,built:2,no_labels:3}},
@@ -66,7 +67,59 @@ assert.doesNotMatch(levare.status,/训练中|正在估算/);
 assert.equal(card(levare,'编排构思学习'),'全曲构思与配置组');
 assert.equal(card(levare,'动作辨认损失'),'0.3200');
 assert.equal(card(levare,'验证时各候选位首选次数（不采样）'),'0 / 42 / 0');
+assert.equal(card(levare,'Slide'),'4 / 9');
+assert.equal(card(levare,'Hold'),'无样本');
+assert.equal(card(levare,'多押'),'未记录');
+assert.equal(card(levare,'同向等距移动'),undefined);
+assert.match(levare.note,/分项分母不能相加/);
+assert.equal(card(older,'验证频率'),'未记录');
+const saved = stage => view({status:'running',result:{composer_v2_training_metrics:training,
+  composer_v2_stage:stage,effective_settings:{validation_every_saves:0}}});
+assert.match(saved('saving').status,/正在保存检查点/);
+assert.match(saved('checkpoint').status,/检查点已保存/);
+assert.equal(card(saved('epoch_complete'),'验证频率'),'仅每轮结束时');
 assert.equal(card(levare,'含有效配置组的更新步数（累计）'),'80');
 assert.equal(card(levare,'已有缓存 / 本次新建'),'26 / 2');
 assert.equal(card(levare,'整个任务预计剩余'),'本次任务已结束');
-console.log('PASS: persisted/log-only validation, de-duplication, missing metrics and mid-epoch validation ETA.');
+const completion = vm.runInNewContext(extract('strictInnerSummary','requireV2ExhaustionSupport')+
+  '\ncomposerV2CompletionMessage',{composerFamilyLabel:()=> 'Levare v2'});
+const batchMessage = strict_inner => completion({result:{composer_v2_batch:{
+  charts:[],completed:3,count:3,strict_inner}}});
+assert.match(batchMessage({mode:'report',checked:2,confirmed:3,uncertain:4,failed:1}),
+  /已检查 2 张，成稿确认 3 处，待核对 4 处，1 张未完成检查/);
+assert.doesNotMatch(batchMessage({mode:'report',checked:0,failed:3}),/确认 0 处/);
+assert.doesNotMatch(batchMessage(undefined),/严格内无/);
+const fields = {};
+for (const [id,value] of Object.entries({Epochs:4,LimitCharts:0,MaxSteps:0,ValidationMaxBatches:128,
+  BatchSize:4,GradAccumulation:8,Precision:'bf16',ActivationCheckpointing:'auto',AudioCacheGb:2,
+  PresetStatus:''})) fields['#v2Train'+id]={value:String(value),dataset:{}};
+fields['#modelFamily']={value:'levare_v2'};
+const form = {element:key=>fields[key],currentTrainingMode:()=> 'fresh',markActivePresetChip(){},
+  updateTrainingControls(){},invalidateTrainingSourcePreview(){},saveSettings(){},window:{},
+  currentModelFamily:()=> 'levare_v2',composerFamilyLabel:()=> 'Levare v2'};
+const setup = source.slice(source.indexOf('const recommendedLearning ='),source.indexOf('function migrateComposerV2ReleaseDefaults'))+
+  extract('applyControlMap','applyAutoQualityPreset')+
+  source.slice(source.indexOf('const V2_TRAIN_SMOKE_PLAN'),source.indexOf('function applyV2GenPreset'));
+vm.runInNewContext(setup+"\napplyV2TrainPreset('smoke');restoreRecommendedLearning();",form);
+assert.deepEqual(['Epochs','LimitCharts','MaxSteps','ValidationMaxBatches'].map(id=>fields['#v2Train'+id].value),
+  ['4','0','0','128']);
+form.currentTrainingMode=()=> 'resume';
+vm.runInNewContext(setup+"\napplyV2TrainPreset('standard16g');",{...form});
+assert.equal(fields['#v2TrainBatchSize'].value,'4');
+assert.equal(fields['#v2TrainGradAccumulation'].value,'8');
+const slots = [{id:'trainingMode',value:'fresh',dataset:{}},
+  {id:'v2TrainDifficultySlot4',type:'checkbox',checked:true,dataset:{}},
+  {id:'v2TrainDifficultySource',value:'chartgate',dataset:{}}];
+const state = {settingsFields:()=>slots,element:()=>null,v2ConditionState:new Map(),hadLevareV2Defaults:true,
+  v2ConditionActive:false,v2TrainPlanBeforeSmoke:null};
+state.values=vm.runInNewContext(extract('collectSettings','migrateSongFormQualityDefaults')+'\ncollectSettings()',state);
+assert.equal(state.values.__composerV2MasterSlotsDefault,1);
+delete state.values.__composerV2MasterSlotsDefault;
+vm.runInNewContext(source.slice(source.indexOf('if (values.__composerV2MasterSlotsDefault'),
+  source.indexOf('  migrateSongFormQualityDefaults(values);')),state);
+assert.equal(state.values.v2TrainDifficultySlot4,true);
+const workspace=fs.readFileSync(path.join(__dirname,'../src/maichart/webui/static/workspace.js'),'utf8');
+const summary=vm.runInNewContext(workspace.slice(workspace.indexOf('const value = (id'),workspace.indexOf('function v2GenerationSearchSummary'))+
+  '\nv2DifficultySummary()', {document:{getElementById:id=>slots.find(f=>f.id===id)}});
+assert.match(summary,/EXPERT/);
+console.log('PASS: progress, group validation, batch warnings, presets and training selection.');

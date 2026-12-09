@@ -160,12 +160,19 @@ def start(handler, payload, *, runtime):
                 with child.lock:
                     status, error = child.status, child.error
                     batch = child.result.get('composer_v2_batch') or {}
+                    result = batch or child.result.get('composer_v2_report') or {}
+                    strict = result.get('strict_inner') or {}
+                    checks = {}
+                    if strict.get('mode') in ('report','enforce'):
+                        checks['strict_inner'] = {k: strict[k] for k in
+                            ('mode','status','confirmed','uncertain','checked','failed') if k in strict}
                     missing = child.result.get('missing_artifacts')
                 if status == 'completed' and (missing or batch.get('failed')):
                     status = 'partial' if batch.get('completed') else 'failed'
                     error = '部分谱面生成失败' if status == 'partial' else '谱面输出缺失或生成失败'
                 finished += 1
-                _update(task, index, status=status, error=error, produced=batch.get('completed', int(status == 'completed')))
+                _update(task, index, status=status, error=error,
+                        produced=batch.get('completed', int(status == 'completed')), **checks)
                 with task.lock:
                     task.result.pop('active_task_id', None)
                     task.progress = finished / len(rows)

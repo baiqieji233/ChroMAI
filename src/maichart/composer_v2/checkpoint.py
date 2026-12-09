@@ -78,6 +78,12 @@ def save_epoch_snapshot(last_path, epoch, interval):
     last_path = Path(last_path)
     prefix = next((f for f in LEVARE_FAMILIES if last_path.name == f"{f}_last.pt"), "composer_v2")
     target = last_path.with_name(f"{prefix}_epoch_{epoch:03d}.pt")
+    return copy_checkpoint(last_path, target)
+
+
+def copy_checkpoint(last_path, target):
+    """Publish an independent copy of an already committed checkpoint."""
+    last_path, target = Path(last_path), Path(target)
     descriptor, temporary = tempfile.mkstemp(prefix=target.name+".", suffix=".tmp", dir=target.parent)
     try:
         with os.fdopen(descriptor, "wb") as destination, last_path.open("rb") as source:

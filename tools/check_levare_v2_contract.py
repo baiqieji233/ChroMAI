@@ -52,11 +52,19 @@ def check(root):
         try:
             with contextlib.redirect_stdout(log):
                 state = train(options)
+            run.progress = [json.loads(line.partition(' ')[2]) for line in log.getvalue().splitlines()
+                            if line.startswith('composer_v2_progress ')]
+            saves = [json.loads(line.partition(' ')[2]) for line in log.getvalue().splitlines()
+                     if line.startswith('composer_v2_checkpoint ') and '"save_sec"' in line]
+            published = [r['optimizer_steps'] for r in saves if r.get('stage') != 'epoch_snapshot']
+            assert len(set(published)) == len(published)
+            assert published == [r['optimizer_steps'] for r in run.progress if r['stage'] == 'saving']
             if options.validation_manifest and family == 'levare_v2':
-                records = [json.loads(line.partition(' ')[2]) for line in log.getvalue().splitlines()
-                           if line.startswith('composer_v2_progress ')]
+                records = run.progress
                 assert any(row.get('validation_levare_group_mass', 0) > 0 and
                            sum(row['validation_group_choices']) >= row['validation_group_examples'] > 0 and
+                           sum(d['hits'] for d in row['validation_group_relations'].values()) == row['validation_group_hits'] and
+                           all(0 <= d['hits'] <= d['total'] for d in row['validation_group_relations'].values()) and
                            row['validation_levare_recognition_loss'] > 0 for row in records)
             return state
         except Exception:
@@ -111,6 +119,32 @@ def check(root):
     run(v2, fresh, '--max-steps', '1', '--validation-manifest', str(fixture(root, holdout=True)),
         '--validation-max-batches', '1')
     assert inspect_payload(read(fresh / last.name))['can_resume']
+    assert (fresh / last.name).read_bytes() == (fresh / best.name).read_bytes()
+    assert not (fresh / last.name).samefile(fresh / best.name)
+    checked = ('--validation-manifest', str(root / 'holdout.json'), '--validation-max-batches', '1')
+    mid = root / 'first_save.pt'
+    def capture_first(path, payload):
+        save(path, payload)
+        if path.name == last.name and payload['training_state']['optimizer_steps'] == 1:
+            save(mid, payload)
+
+    for cadence in (0, 2):
+        path = root / f'every_{cadence}'
+        with patch('maichart.composer_v2.train.save', capture_first):
+            run(v2, path, *checked, '--validation-every-saves', str(cadence), '--epochs', '1')
+        checks = [r['optimizer_steps'] for r in run.progress if r['stage'] == 'checkpoint_validation']
+        steps = [r['optimizer_steps'] for r in run.progress if r['stage'] == 'saving']
+        assert checks == (steps[1:-1:2] if cadence else [])
+        assert any(r['stage'] == 'epoch_complete' and r['validation_loss'] is not None for r in run.progress)
+    a, b = (read(root / f'every_{n}' / inference.name) for n in (0, 2))
+    for key, value in a['model_state_dict'].items():
+        torch.testing.assert_close(value, b['model_state_dict'][key], rtol=0, atol=0)
+    run(v2, root / 'continue_every_2', *checked, '--resume', str(mid), '--epochs', '1')
+    assert [r['optimizer_steps'] for r in run.progress if r['stage'] == 'checkpoint_validation'] == checks
+    actual = read(root / 'continue_every_2' / inference.name)
+    assert actual['training_contract']['validation_every_saves'] == 2
+    for key, value in b['model_state_dict'].items():
+        torch.testing.assert_close(value, actual['model_state_dict'][key], rtol=0, atol=0)
     print('PASS: Levare v2 fresh, v1 migration, inference, resume and group validation on CPU')
 
 

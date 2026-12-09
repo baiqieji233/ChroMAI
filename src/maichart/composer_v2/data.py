@@ -4,6 +4,8 @@ No legacy FormDataset, draft targets, load curves or latent labels are built.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -46,6 +48,50 @@ def _report_preparation(stage, completed, total, started, **details):
     print('composer_v2_prepare ' + json.dumps(message, ensure_ascii=False), flush=True)
 
 
+# The audio-local sampler mixes 16 recordings per block. Retain a second
+# block for carry-over, multiple difficulties and cross-block references.
+AUDIO_BLOCK_SONGS = 16
+SUMMARY_CACHE_SONGS = 2 * AUDIO_BLOCK_SONGS
+
+
+class _TrainingSummary(Mapping):
+    """One chart clock, with bulky recording data shared by a bounded LRU.
+
+    AudioBankReference.summary uses the existing, validated summary sidecar.
+    Holding its unpacked MERT matrices on *every* song defeats the mapping
+    budget on large corpora. Batch tensors own their arrays after eviction.
+    """
+    def __init__(self, audio, clock, cache):
+        self._audio = audio
+        self._clock = clock
+        self._cache = cache
+        self._beats = None
+
+    def _values(self):
+        key = self._audio.directory
+        cache = self._cache
+        if key not in cache:
+            cache[key] = self._audio.summary(160)
+            if len(cache) > SUMMARY_CACHE_SONGS:
+                cache.popitem(last=False)
+        cache.move_to_end(key)
+        return cache[key]
+
+    def __getitem__(self, key):
+        if key != 'beats':
+            return self._values()[key]
+        if self._beats is None:
+            self._beats = _beats_at_seconds(self._clock, self._values()['times_sec'])
+        return self._beats
+
+    def __iter__(self):
+        yield from self._values()
+        yield 'beats'
+
+    def __len__(self):
+        return len(self._values()) + 1
+
+
 @dataclass
 class ComposerV2Song:
     song_id: str
@@ -60,7 +106,7 @@ class ComposerV2Song:
     quality: dict | None = None
     audio: object | None = None
     sustain: object | None = None
-    summary: dict | None = None
+    summary: Mapping | None = None
     point_beats: list = field(default_factory=list)
     reference_cache: dict = field(default_factory=dict)
     authored_end_beat: Fraction | None = None
@@ -373,11 +419,13 @@ class ComposerV2Dataset(Dataset):
         return self
 
     def _prepare_audio(self):
+        from .audio import AudioBankReference
         store = self.audio_store
         to_reference = getattr(store, 'reference', None)
         by_path = {}
         references = {}
         summaries = {}
+        summary_cache = OrderedDict()
         conditions = {}
         usable = []
         total = len({str(song.audio_path) for song in self.songs})
@@ -417,11 +465,15 @@ class ComposerV2Dataset(Dataset):
                 self.audit['skipped'].append(rejected)
                 print('composer_v2_chart_rejected ' + json.dumps(rejected, ensure_ascii=False), flush=True)
                 continue
-            if audio_key not in summaries:
-                summaries[audio_key] = song.audio.summary(160)
-            summary = summaries[audio_key]
-            song.summary = dict(summary)
-            song.summary['beats'] = _beats_at_seconds(song.clock, summary['times_sec'])
+            if (getattr(self, 'levare_stream', False) and total > SUMMARY_CACHE_SONGS
+                    and isinstance(song.audio, AudioBankReference)):
+                song.summary = _TrainingSummary(song.audio, song.clock, summary_cache)
+            else:
+                if audio_key not in summaries:
+                    summaries[audio_key] = song.audio.summary(160)
+                summary = summaries[audio_key]
+                song.summary = dict(summary)
+                song.summary['beats'] = _beats_at_seconds(song.clock, summary['times_sec'])
             # Only source E is capped/extended to the input-audio extent. No note moves.
             song.end_beat = audio_end
             late_sustains = ([] if song.sustain is None else [marker for marker in song.sustain.markers
@@ -709,7 +761,7 @@ class LengthBucketBatchSampler:
         # can be reused. Carry partial batches forward without changing the
         # number of steps, even for blocks containing very short charts.
         group_order = rng.permutation(len(self.audio_groups))
-        songs_per_block = 16
+        songs_per_block = AUDIO_BLOCK_SONGS
         width = self.batch_size * self.bucket_batches
         remainder = []
         batch_index = 0

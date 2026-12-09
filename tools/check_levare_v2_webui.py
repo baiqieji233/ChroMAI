@@ -11,6 +11,24 @@ from maichart.webui import composer_v2_api as api
 from maichart.webui import generation_queue
 
 
+def check_progress():
+    import json
+    from maichart.webui.server import TaskState, _update_composer_progress
+    task = TaskState("check", "composer_v2_train")
+    for phase, label in [("epoch_complete", "等待保存"), ("saving", "正在保存"), ("checkpoint", "已保存")]:
+        prefix = "composer_v2_checkpoint" if phase == "checkpoint" else "composer_v2_progress"
+        _update_composer_progress(task, prefix + " " + json.dumps(dict(stage=phase, epoch=1, optimizer_steps=32)))
+        assert label in task.message, task.message
+    from maichart.composer_v2 import batch_generate
+    report = dict(charts=[], completed=0, failed=0)
+    with patch.object(batch_generate, "_write"), patch.object(batch_generate, "_emit"):
+        for i, strict in enumerate([dict(confirmed=1, uncertain=2), dict(status="failed"),
+                                    dict(confirmed=0, uncertain=2)]):
+            row = dict(index=i, status="completed", strict_inner=dict(mode="report", **strict))
+            batch_generate._record(report, row, None)
+    assert report["strict_inner"] == dict(mode="report", checked=2, failed=1, confirmed=1, uncertain=4)
+
+
 def check(root):
     manifest = root / "manifest.json"
     manifest.write_text("{}", encoding="utf8")
@@ -35,12 +53,15 @@ def check(root):
         assert not api._inspect_for_family(parent, "levare_v2", mode="generate")["valid"]
         for mode in ("fresh", "finetune"):
             payload = dict(settings, mode=mode, checkpoint_dir=str(root / mode))
+            cadence = 0 if mode == "fresh" else 3
+            payload["validation_every_saves"] = cadence
             if mode == "finetune":
                 payload.update(init_checkpoint=str(parent), model_config=old, vocab_size=codec.vocab_size)
                 assert api._estimate_model(payload, mode)[2] == parameters
             api.start_train(handler, payload, runtime=runtime)
             args, kwargs = runtime._run_subprocess_task.call_args
             cli = train.parser().parse_args(args[1][2:])
+            assert cli.validation_every_saves == cadence
             assert cli.family == "levare_v2" and cli.timing_recovery == "off"
             assert cli.slide_route_learning == "route_mix_v1" and cli.intensity_curve == config.intensity_policy
             assert cli.hand_plan_policy == config.hand_plan_policy == "contact_memory_v2"
@@ -51,6 +72,15 @@ def check(root):
     modes = ("off", "report", "enforce")
     inspection.update(model_family="levare_v2", model_config=config.to_dict(), sequence_policy=config.sequence_policy)
     with patch.object(api, "inspection", return_value=inspection):
+        inspection["args"] = {"manifest": str(manifest)}
+        for stored in (None, 0, 3):
+            inspection["training_contract"] = {} if stored is None else {"validation_every_saves": stored}
+            payload = dict(settings, mode="resume", init_checkpoint=str(parent),
+                           checkpoint_dir=str(root / "resume"), validation_every_saves=10)
+            api.start_train(handler, payload, runtime=runtime)
+            task, command = runtime._run_subprocess_task.call_args.args[:2]
+            assert "--validation-every-saves" not in command
+            assert task.result["effective_settings"]["validation_every_saves"] == (1 if stored is None else stored)
         options = dict(model_family="levare_v2", audio=str(source), checkpoint=str(parent))
         songs = [dict(id=mode, settings=dict(options, strict_inner=mode)) for mode in (*modes, "invalid")]
         rows, commands = generation_queue._prepare(dict(songs=songs), runtime)
@@ -62,6 +92,7 @@ def check(root):
 
 
 if __name__ == "__main__":
+    check_progress()
     with TemporaryDirectory() as directory:
         check(Path(directory))
     print("Levare v2 WebUI defaults, migration, sizing and generation options passed")

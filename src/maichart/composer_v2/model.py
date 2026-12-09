@@ -918,7 +918,10 @@ class ComposerV2(nn.Module):
             if rim_features is not None:
                 logits=logits+self.spatial_history.rim_bias(queried,rim_features[button_queries]).to(logits.dtype)
             if group_action is not None:
-                logits = logits + strength * group_action[button_queries][..., :8].to(logits.dtype)
+                # Match the full-vocabulary path for Hold and Slide starts too.
+                tap = value[button_queries].eq(self.group_tap_id)
+                moves = group_action[button_queries][..., :8] * tap[..., None]
+                logits = logits + strength * moves.to(logits.dtype)
             if intent_plan is not None and intent_plan.strength > 0.:
                 residual, strength = self.intent.residual(normalized, value, beats,
                     weight.index_select(0, self.rim_button_ids), intent_plan)

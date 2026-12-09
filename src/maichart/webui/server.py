@@ -336,6 +336,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                                               "composer_v2_memory_budgets": True,
                                               "composer_v2_activation_checkpointing": True,
                                               "composer_v2_training_window_events": True,
+                                              "composer_v2_validation_every_saves": True,
                                               "composer_v2_timing_recovery": True,
                                               "composer_v2_reviewed_reference_policy": True,
                                               "composer_v2_phrase_rank_policy": True,
@@ -2214,7 +2215,10 @@ def _update_composer_progress(task: TaskState, line: str) -> None:
                 task.message = f'训练第 {epoch}/{target or "?"} 轮 · 正在估算剩余时间'
             elif stage == 'validation':
                 task.result['composer_v2_validation'] = dict(data)
-                task.message = f'验证第 {epoch} 轮'
+                task.message = (f"第 {data.get('optimizer_steps', '?')} 步保存前验证"
+                                if data.get('scope') == 'checkpoint' else f'第 {epoch} 轮结束验证')
+            elif stage == 'saving':
+                task.message = f"正在保存第 {data.get('optimizer_steps', '?')} 步的检查点，请勿关闭"
             elif stage == 'checkpoint_validation':
                 task.result['composer_v2_checkpoint_validation'] = dict(data)
                 history = task.result.setdefault('composer_v2_validation_history', [])
@@ -2245,14 +2249,19 @@ def _update_composer_progress(task: TaskState, line: str) -> None:
                 del history[:-200]
                 task.result["epoch"] = epoch
                 if target and epoch is not None: task.progress = min(.99, float(epoch) / float(target))
-                task.message = f"第 {epoch}/{target or '?'} 轮完成，验证与保存结果已更新"
+                task.message = f"第 {epoch}/{target or '?'} 轮计算完成，等待保存检查点"
             else:
                 task.message = "跳过本次非有限数值更新" if stage == "nonfinite_update_skipped" else "更新训练状态"
         elif prefix == "composer_v2_checkpoint":
             task.result["composer_v2_stage"] = "checkpoint"
             # Checkpoint epoch is a completed-epoch cursor (zero during epoch 1),
             # not the one-based epoch in training progress records.
-            task.message = f"保存检查点 · 参数更新 {data.get('optimizer_steps', 0)} 步"
+            if stage == 'parent_preserved':
+                task.message = "已备份原检查点"
+            elif stage == 'epoch_snapshot':
+                task.message = f"第 {data.get('epoch', '?')} 轮快照已保存"
+            else:
+                task.message = f"第 {data.get('optimizer_steps', '?')} 步检查点已保存"
         elif prefix == "composer_v2_batch":
             task.result['composer_v2_batch_progress'] = dict(data)
             task.progress = min(.99, max(0., float(data.get('progress',

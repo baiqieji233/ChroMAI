@@ -11,6 +11,7 @@ import torch
 
 from maichart.composer_v2.model import ComposerV2Config, build_model
 from maichart.composer_v2.stream_data import collate_stream
+from maichart.composer_v2.train import _select_loss_positions
 from maichart.event_timing import EventPoint, EventTempo
 from maichart.tempo_clock import TempoClock
 from maichart.levare.group_data import (
@@ -114,6 +115,24 @@ def check_model(root):
         assert 0 < original_steps.abs().max() <= .65
         assert group._action_delta(torch.zeros_like(action), first).count_nonzero() == 0
         group.write.weight.normal_(0, .08)
+        # Query-only diagnostics must apply the same movement bias as normal
+        # scoring, even after a Tap is followed by a Slide.
+        full = model(batch)
+        compact = dict(batch)
+        _select_loss_positions(compact)
+        sparse = model(compact)
+        positions = compact['loss_positions']
+        torch.testing.assert_close(sparse['logits'], full['logits'].flatten(0, 1)[positions])
+        torch.testing.assert_close(model.loss(full, batch)[0], model.loss(sparse, compact)[0])
+        taps = batch['input_ids'].eq(data.codec.ids['N:tap'])
+        slides = batch['input_ids'].eq(data.codec.ids['N:slide'])
+        assert taps.any() and slides.any()
+        queries = (taps | slides).nonzero(as_tuple=True)
+        buttons = model.decode(batch, model.encode_audio(batch), incremental=False, button_queries=queries)
+        torch.testing.assert_close(buttons, full['logits'][queries].index_select(-1, model.rim_button_ids))
+        guarded = dict(batch, gesture_positions=torch.empty(0))
+        _select_loss_positions(guarded)
+        assert 'loss_positions' not in guarded
         baseline = group(batch, plan)['delta']
         altered = batch['levare_group_facts'].clone()
         altered[:, HISTORY+2:] = torch.randn_like(altered[:, HISTORY+2:])

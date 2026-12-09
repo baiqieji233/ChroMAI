@@ -737,6 +737,12 @@ def start_train(handler,payload,*,runtime):
         settings['resolved_batch_layout']=resolved_layout
     settings['batch_layout']=batch_layout
     _arg(args,'--batch-layout',batch_layout)
+    if mode == 'resume':
+        settings['validation_every_saves'] = saved_contract.get('validation_every_saves', 1)
+    else:
+        cadence = _integer(payload, 'validation_every_saves', 1, minimum=0)
+        settings['validation_every_saves'] = cadence
+        _arg(args, '--validation-every-saves', cadence)
     if settings["d_model"]%settings["nhead"]: raise ValueError("d_model 必须能被 nhead 整除")
     if settings["lr"]<=0: raise ValueError("lr 必须大于0")
     if settings["dropout"]>=1 or settings["min_lr_ratio"]>1: raise ValueError("dropout/min_lr_ratio 超出范围")

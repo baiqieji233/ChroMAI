@@ -184,7 +184,7 @@ class ConfigurationGroups(nn.Module):
         tracks = (weight.to(history.dtype) @ history) / weight.sum(-1, keepdim=True).clamp_min(1)
         return embedded, tracks.flatten(2), active, close
 
-    def masked_recognition(self, facts, valid=None):
+    def masked_recognition(self, facts, valid=None, *, breakdown=False):
         """Check a completed movement without feeding its answer bits back in."""
         labels = facts.index_select(-1, self.relation_ids).gt(.5)
         eligible = labels.any(-1) & facts[..., INDEX['valid']].bool()
@@ -192,17 +192,25 @@ class ConfigurationGroups(nn.Module):
             eligible &= valid
         masked = facts.index_fill(-1, self.relation_ids, 0.)
         scores = self.recognize(self.encoder(masked)).index_select(-1, self.relation_ids)
-        matches = labels.gather(-1, scores.argmax(-1, keepdim=True)).squeeze(-1)
-        return torch.stack(((matches & eligible).sum(), eligible.sum()))
+        best = scores.argmax(-1, keepdim=True)
+        matches = labels.gather(-1, best).squeeze(-1)
+        counts = torch.stack(((matches & eligible).sum(), eligible.sum()))
+        if not breakdown:
+            return counts
+        # Multiple relations can coexist. Each goes into its own denominator,
+        # but only the top-scoring one can count as a hit for that event.
+        present = (labels & eligible[..., None]).reshape(-1, len(RELATIONS))
+        hits = present & (best.reshape(-1, 1) == torch.arange(len(RELATIONS), device=facts.device))
+        return torch.cat((counts, hits.sum(0), present.sum(0)))
 
-    def validation_counts(self, batch, choices=None):
+    def validation_counts(self, batch, choices=None, *, breakdown=False):
         truth = batch['levare_group_facts'][:, HISTORY:]
         valid = batch['levare_group_weight'][:, :-1] > 0
         if 'sample_weight' in batch:
             valid &= batch['sample_weight'][:, None] > 0
         if 'mechanics_rows' in batch:
             valid &= ~batch['mechanics_rows'][:, None]
-        counts = self.masked_recognition(truth, valid)
+        counts = self.masked_recognition(truth, valid, breakdown=breakdown)
         if choices is None:
             return counts
         # Report greedy occupancy separately from seeded generation. Slots
@@ -251,7 +259,10 @@ class ConfigurationGroups(nn.Module):
         best = logits.argmax(-1)
         chosen = proposals.gather(2, best[..., None, None].expand(-1, -1, 1, LATENT)).squeeze(2)
         if self.training:
-            soft = (logits.softmax(-1)[..., None] * proposals).sum(2)
+            # The hard gather already sends the writing gradient to the winner.
+            # The surrogate should teach the ranker only. Content in the other
+            # slots still learns from the mixture and matched demonstrations.
+            soft = (logits.softmax(-1)[..., None] * proposals.detach()).sum(2)
             chosen = chosen + (soft - soft.detach())
         return chosen * scores[..., -1:].sigmoid(), best
 

@@ -578,12 +578,15 @@ class Levare(ComposerV2):
             removed = torch.where(edit_mask, segment, removed)
         retained = valid & ~removed
         order = (~retained).int().argsort(dim=1, stable=True)
-        pad_ids = collect((labels * target_pad).float()).long().clamp(0, self.codec.vocab_size - 1)
+        # Segment repair can include chords and multiple Slide arguments.
+        # A sum of several vocabulary IDs is never a button label. Only use
+        # unique-pad events for the auxiliary classifier and its corruptions.
+        pad_ids = collect((labels * target_pad).float()).long().masked_fill(~eligible, 0)
         # Compare genuine transitions with deliberately misplaced event material.
         # These are weak labels, so only changed and supervised entries get a vote.
         origin = torch.arange(count, device=ids.device)[None, :].expand_as(valid)
         other = (origin + (valid.sum(1, keepdim=True) // 2).clamp_min(1)) % valid.sum(1, keepdim=True).clamp_min(1)
-        suspect = removed & _gather(eligible, other) & (_gather(pad_ids, other) != pad_ids)
+        suspect = removed & eligible & _gather(eligible, other) & (_gather(pad_ids, other) != pad_ids)
         trial = torch.where(suspect[..., None], _gather(events, other), events)
         # Both views use the same beat and recording. Keep them in separate
         # batch rows so review attention cannot reveal the removed notes.
@@ -597,15 +600,18 @@ class Levare(ComposerV2):
         read = self._read_edit(self.levare_mask_note.expand_as(events), beats, review)
         edit = F.linear(read, self.token_weight(), self.output_bias)
         cost = F.cross_entropy(edit.transpose(1, 2).float(), pad_ids, reduction='none')
-        mass = confidence * removed * retained.any(1, keepdim=True)
+        mass = confidence * eligible * removed * retained.any(1, keepdim=True)
         reconstruction = (mass * cost).sum() / mass.sum().clamp_min(1)
         if exercise:
             # Normal generation loss was already computed without a draft.
             # This second read sees only the retained events; supervision is
             # restricted to the missing events, including their timing tokens.
-            target_group = F.pad(group[:, 1:], (0, 1))
+            # Own the target, not the next padded input. A non-terminal slice
+            # ends on an END_EVENT label without a corresponding input token.
+            target_group = group + labels.eq(self.codec.at_id).long()
             missing = F.pad(removed & edit_mask, (1, 0)).gather(1, target_group)
-            selected = (missing & labels.ne(-100) & weights.gt(0) & retained.any(1, keepdim=True))
+            selected = (missing & labels.ne(-100) & labels.ne(self.codec.eos_id)
+                        & weights.gt(0) & retained.any(1, keepdim=True))
             indices = selected.flatten().nonzero().flatten()
             if len(indices):
                 editor, edit_cache = self._edit_prefix(batch, cache, indices, review)

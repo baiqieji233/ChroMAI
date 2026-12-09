@@ -7,7 +7,8 @@ import json
 import math
 import numpy as np
 import torch
-from .data import ComposerV2Dataset,collate_composer_v2
+from .batching import sorting_source
+from .data import AUDIO_BLOCK_SONGS, ComposerV2Dataset, collate_composer_v2
 from .defaults import (MUSICAL_CONTEXT_PROBABILITY, AUDIO_WRITING_POLICIES, BOUNDARY_WRITING,
                        GRID_WRITING_POLICIES, MOTION_WRITING_POLICIES)
 from .stream_codec import POLICY,StreamCodec
@@ -18,6 +19,8 @@ _SELECT_REFERENCE = object()
 _REFERENCE_CACHE_SONGS = 128
 _REFERENCE_QUERY_ROWS = 1024
 _CONFIGURATION_CACHE_SONGS = 32
+_WRITING_CACHE_SONGS = 2 * AUDIO_BLOCK_SONGS
+_WRITING_CACHE_BYTES = 96 * 1024 * 1024
 
 
 def _song_cache_key(song):
@@ -475,11 +478,26 @@ class StreamDataset(ComposerV2Dataset):
         if not hasattr(self,'_writing_audio_cache'):
             self._writing_audio_cache=OrderedDict()
         key=song.stream_cache_key or _song_cache_key(song)
-        if key not in self._writing_audio_cache:
-            self._writing_audio_cache[key]=audio_rows(self._profile(song),song.clock)
-            if len(self._writing_audio_cache)>8:self._writing_audio_cache.popitem(last=False)
-        self._writing_audio_cache.move_to_end(key)
-        return inputs(self._writing_audio_cache[key],song,anchors)
+        cache = self._writing_audio_cache
+        if key in cache:
+            cache.move_to_end(key)
+            rows = cache[key]
+        else:
+            rows = audio_rows(self._profile(song), song.clock)
+            if rows.nbytes <= _WRITING_CACHE_BYTES:
+                cache[key] = rows
+                size = sum(table.nbytes for table in cache.values())
+                while len(cache) > _WRITING_CACHE_SONGS or size > _WRITING_CACHE_BYTES:
+                    size -= cache.popitem(last=False)[1].nbytes
+        return inputs(rows, song, anchors)
+
+    @staticmethod
+    def finish_sorted_audio(item):
+        sample, seconds = item.pop('_deferred_audio')
+        mel, semantic, valid = sample(seconds)
+        item.update(bank_audio=torch.as_tensor(mel, dtype=torch.float32),
+                    bank_semantic=torch.as_tensor(semantic),
+                    bank_semantic_mask=torch.as_tensor(valid, dtype=torch.bool))
 
     def tile(self,song,anchor,*,include_beat_features=True):
         if not hasattr(self,'tile_cache'):self.tile_cache=OrderedDict()
@@ -743,20 +761,29 @@ class StreamDataset(ComposerV2Dataset):
                 envelope_beats = ticks / 24.
             envelope=onset_envelope(song.audio,song.clock,envelope_beats)
         sample_frames = getattr(song.audio, 'sample_for_training', None) if training and not levare else None
-        if sample_frames is not None:
+        # Sorting an entire optimizer update only needs the token sequence
+        # and weights. Interpolate local frames for one microbatch at a time,
+        # on the same CPU loader thread, with the original timestamps.
+        defer = (levare and training and _reference_index is not None
+                 and sorting_source.get() is self)
+        if defer:
+            audio = dict(_deferred_audio=(getattr(song.audio, 'sample_training_window', song.audio.sample), seconds))
+        elif sample_frames is not None:
             mel, semantic, semantic_right, semantic_weight, valid = sample_frames(seconds)
         else:
             sample = song.audio.sample
             if training and levare:
                 sample = getattr(song.audio, 'sample_training_window', sample)
             mel,semantic,valid=sample(seconds)
+        if not defer:
+            audio = dict(bank_audio=torch.as_tensor(mel,dtype=torch.float32), bank_semantic=torch.as_tensor(semantic),
+                         bank_semantic_mask=torch.as_tensor(valid,dtype=torch.bool))
         summary=song.summary
         out=dict(input_ids=torch.tensor(ids),labels=torch.tensor(labels),token_weights=torch.tensor(weights),
             token_beats=torch.tensor(clocks,dtype=torch.float32),token_mask=torch.ones(len(ids),dtype=torch.bool),
             tile_ids=[lookup[math.floor(t)] for t in clocks],anchors=anchors,
             local_anchors=local_anchors, local_tile_ids=[local_lookup[self.local_anchor(t)] for t in clocks],
-            bank_audio=torch.as_tensor(mel,dtype=torch.float32),bank_semantic=torch.as_tensor(semantic),
-            bank_semantic_mask=torch.as_tensor(valid,dtype=torch.bool),
+            **audio,
             tile_frames=torch.tensor(tile_frames,dtype=torch.long),
             local_beats=torch.tensor(local_beats,dtype=torch.float32),
             local_mask=torch.as_tensor(((seconds>=0)&(seconds<=song.audio.duration_sec))[tile_frames],dtype=torch.bool),

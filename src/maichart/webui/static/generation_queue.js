@@ -700,6 +700,10 @@
       info.append(node("strong",job.name),node("small",(statusNames[job.status] || job.status)+
         (job.produced ? " · "+job.produced+" 张" : "")+(job.settings ? " · 种子 "+job.settings.seed : "")+
         (current?.message ? " · "+current.message : "")));
+      if (job.strict_inner) {
+        const warning = job.strict_inner.confirmed > 0 || job.strict_inner.failed > 0 || job.strict_inner.status === "failed";
+        info.append(node("small", strictInnerSummary(job.strict_inner), warning ? "batch-error" : "muted"));
+      }
       if (job.error) info.append(node("small",job.error.split("\n")[0],"batch-error"));
       row.append(info);
       if (job.task_id) {

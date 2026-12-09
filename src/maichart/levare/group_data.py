@@ -21,7 +21,7 @@ from maichart.generation.muri.parser import _parse_one
 from .cache import read_or_build
 from .data import LevareDataset, _quality_curve
 
-SCHEMA = 'levare_group_facts_v2'
+SCHEMA = 'levare_group_facts_v3'
 # Local receptive field, independent of musical boundaries. Active routes and
 # running history are carried separately for as long as they are relevant.
 HISTORY = 8
@@ -56,6 +56,7 @@ class Route:
     passages: tuple
     progress: int
     hold: bool
+    has_head_star: bool
 
 
 @dataclass(frozen=True)
@@ -134,7 +135,8 @@ def _describe(text, bpm):
             row[INDEX['wait']] = max(row[INDEX['wait']], trace)
             row[INDEX['duration']] = max(row[INDEX['duration']], duration)
             routes.append(Route(0., trace, end, lane, marker['end_lane'], tuple(sequence),
-                                tuple(passages), int(bool(sequence and marker['has_head_star'])), not slide))
+                                tuple(passages), int(bool(sequence and marker['has_head_star'])),
+                                not slide, bool(slide and marker['has_head_star'])))
     row[INDEX['valid']] = 1.
     return row, key, tuple(routes), tuple(sorted(pads))
 
@@ -177,6 +179,7 @@ def observe(previous, point, clock):
     row[INDEX['gesture_length']] = math.log1p(run) / 4
 
     active = []
+    new_star = any(route.has_head_star for route in starts)
     for route in previous.routes:
         elapsed = second - route.begin
         if elapsed > route.end + .2:
@@ -190,7 +193,7 @@ def observe(previous, point, clock):
             tracing = not waiting and elapsed < route.end - 1.e-7
             row[INDEX['waiting']] += waiting
             row[INDEX['tracing']] += tracing
-            row[INDEX['head_on_trace']] += bool(starts and tracing)
+            row[INDEX['head_on_trace']] += new_star and tracing
             # Parallel routes are a set. Reordering Simai branches must not
             # erase another branch's terminal hit or change the leading phase.
             if waiting:
@@ -210,7 +213,7 @@ def observe(previous, point, clock):
                 if pos == len(route.sequence):
                     row[INDEX['pretrace_end']] = 1.
                 route = Route(route.begin, route.trace, route.end, route.lane, route.tail,
-                              route.sequence, route.passages, pos, False)
+                              route.sequence, route.passages, pos, False, route.has_head_star)
             if route.sequence:
                 row[INDEX['route_fraction']] = max(row[INDEX['route_fraction']], pos / len(route.sequence))
             for new in starts:
@@ -225,7 +228,7 @@ def observe(previous, point, clock):
                 if not other.hold and max(new.trace, other.trace) < min(new.end, other.end) - 1.e-7:
                     row[INDEX['overlap']] += 1.
         active.append(Route(second, new.trace, new.end, new.lane, new.tail, new.sequence,
-                            new.passages, new.progress, new.hold))
+                            new.passages, new.progress, new.hold, new.has_head_star))
     count = previous.count + 1
     totals = tuple(float(value + row[INDEX[name]]) for value, name in
                    zip(previous.totals, ('slide', 'chord', 'ring_continuation')))

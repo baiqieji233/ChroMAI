@@ -21,7 +21,7 @@ from maichart.levare.family import (
     PHRASE_SCOPES, PHRASE_WRITER, PHRASE_SELECTOR,
 )
 from .batching import compatible_contract
-from .checkpoint import FAMILY,SCHEMA,read,save,save_epoch_snapshot,inspect_payload
+from .checkpoint import FAMILY,SCHEMA,read,save,save_epoch_snapshot,inspect_payload,copy_checkpoint
 from .codec import ComponentCodec
 from .data import (AUDIO_LOCAL_BATCH_ORDER, GLOBAL_BATCH_ORDER, ComposerV2Dataset,
                    collate_composer_v2, LengthBucketBatchSampler)
@@ -48,6 +48,8 @@ def parser():
     result.add_argument('--levare-preferences', help='Reviewed candidate comparison file for Levare training')
     result.add_argument("--manifest",required=True)
     result.add_argument("--validation-manifest")
+    result.add_argument('--validation-every-saves', type=int,
+                        help='轮中每保存几次验证一次，默认 1，0 仅轮末验证。续训继承。')
     result.add_argument('--quality-enabled', action=argparse.BooleanOptionalAction, default=True,
                         help='Read saved chart/region weights; required for reviewed-only sources')
     result.add_argument("--checkpoint-dir",required=True)
@@ -339,6 +341,7 @@ def _validation_loader(dataset,batch_size,seed,device,maximum,policy):
         batches=list(sampler)
         indices=[index for batch in (batches[:maximum] if maximum else batches) for index in batch]
     loader.validation_coverage=coverage_report(dataset,indices,policy,maximum_batches=maximum)
+    loader.validation_song_indices = frozenset(dataset.windows[i][0] for i in indices)
     return loader
 
 def _sync(device):
@@ -427,8 +430,8 @@ def _validate(model,loader,device,precision,maximum):
     has_groups = hasattr(model, 'levare_group')
     if has_groups:
         group_totals = torch.zeros(1 + len(GROUP_LOSSES), device=device)
-        from maichart.levare.groups import CHOICES
-        recognized = torch.zeros(2 + CHOICES, device=device, dtype=torch.long)
+        from maichart.levare.groups import CHOICES, RELATIONS
+        recognized = torch.zeros(2 + 2 * len(RELATIONS) + CHOICES, device=device, dtype=torch.long)
     future_configuration_numerator=torch.zeros((),device=device)
     if has_intent:
         intent_totals = torch.zeros(len(intent_policy.METRICS), device=device)
@@ -452,6 +455,12 @@ def _validate(model,loader,device,precision,maximum):
             phase_mass=_phase_budget(batch,phase_tokens)
             if not math.isfinite(mass) or mass<0:raise ValueError("Invalid validation token weight budget")
             queries=spatial.queries(batch,index) if spatial else None
+            # Keep the full causal history, project only scored positions.
+            # Do this on the CPU, including remapping the phase evidence.
+            # Gesture pairs also need unlabelled logits and opt out inside.
+            if 'input_ids' in batch and 'loss_positions' not in batch:
+                batch = dict(batch)
+                _select_loss_positions(batch)
             batch=_device_batch(batch,device)
             if has_intent:
                 batch['intent_mode'] = 'soft'
@@ -466,7 +475,8 @@ def _validate(model,loader,device,precision,maximum):
                 loss,metrics=model.loss(output,batch)
             finite=finite&torch.isfinite(loss)
             if has_groups and 'levare_group_mass' in metrics:
-                recognized += model.levare_group.validation_counts(batch, output['levare_group_choices'])
+                recognized += model.levare_group.validation_counts(
+                    batch, output['levare_group_choices'], breakdown=True)
                 supervised = metrics['levare_group_mass']
                 group_totals[0] += supervised
                 group_totals[1:] += supervised * torch.stack([metrics[key] for key in GROUP_LOSSES])
@@ -523,9 +533,11 @@ def _validate(model,loader,device,precision,maximum):
             ('validation_' + k for k in intent_policy.METRICS), (intent_totals / mass_sum).tolist()))
     if has_groups:
         supervised, *values = group_totals.tolist()
-        hits, eligible, *choices = recognized.tolist()
+        hits, eligible, *detail = recognized.tolist()
+        n = len(RELATIONS)
+        relations = {name: dict(hits=detail[i], total=detail[n+i]) for i, name in enumerate(RELATIONS)}
         model.validation_intent_metrics.update(validation_group_hits=hits, validation_group_examples=eligible,
-                                               validation_group_choices=choices)
+                                               validation_group_choices=detail[2*n:], validation_group_relations=relations)
         model.validation_intent_metrics['validation_levare_group_mass'] = supervised
         model.validation_intent_metrics.update({
             'validation_' + key: value / supervised if supervised else None
@@ -721,6 +733,13 @@ def _train(args):
     parent_sequence=(parent.get('model_config') or parent.get('config')).get('sequence_policy','window_v1') if parent else None
     args.sequence_policy=getattr(args,'sequence_policy',None) or (parent_sequence if parent else 'continuous_events_v1')
     parent_contract = (parent.get('training_contract') or {}) if parent else {}
+    saved_every = parent_contract.get('validation_every_saves', 1)
+    if getattr(args, 'validation_every_saves', None) is None:
+        args.validation_every_saves = saved_every if args.resume else 1
+    if type(args.validation_every_saves) is not int or args.validation_every_saves < 0:
+        raise ValueError('轮中验证间隔须为非负整数，0 表示仅轮末验证。')
+    if args.resume and args.validation_every_saves != saved_every:
+        raise ValueError('断点续训须沿用原轮中验证间隔。')
     if getattr(args, 'lr_decay_end_step', None) is None:
         args.lr_decay_end_step = parent_contract.get('lr_decay_end_step', 0) if args.resume else 0
     learning_rate.validate(args.lr_schedule, args.warmup_steps, args.lr_decay_end_step)
@@ -1068,6 +1087,13 @@ def _train(args):
         if args.hand_plan_policy!='off':
             validation_options['full_sources_only']=True
         validation=dataset_class(args.validation_manifest,**validation_options) if args.validation_manifest else None
+    from .batching import FULL_INPUT, resolve_layout, resume_cursor
+    batch_layout,source_batch_size,validation_batch_size=resolve_layout(
+        getattr(args,'batch_layout','auto'),args.batch_size,args.grad_accumulation,parent if args.resume else None)
+    args.batch_layout=batch_layout
+    from .validation_sampling import POLICY as VALIDATION_POLICY,LEGACY as LEGACY_VALIDATION,coverage_report
+    validation_policy=parent['training_contract'].get('validation_sampling',LEGACY_VALIDATION) if args.resume else VALIDATION_POLICY
+    validation_loader=_validation_loader(validation,validation_batch_size,args.seed,device,args.validation_max_batches,validation_policy) if validation else None
     hand_cache_contract = {}
     if args.hand_plan_policy in hand_plan.hand_memory.POLICIES and not phrase_training:
         from . import hand_label_cache
@@ -1089,7 +1115,15 @@ def _train(args):
                 emit('runtime',stage='hand_label_cache_start',split=split,limit=cap,workers=workers)
                 def progress(**stats):
                     emit('runtime',stage='hand_label_cache_build',split=split,**stats)
-                identity_labels,stats=hand_label_cache.prepare(ds,limit=cap,workers=workers,progress=progress)
+                kwargs = {}
+                if split == 'validation' and validation_loader is not None:
+                    used = validation_loader.validation_song_indices
+                    # Old resumes must still hash the original full selection.
+                    scoped = (saved_labels.get(split, {}).get('selection_scope') == 'validation_windows_v1'
+                              if args.resume else len(used) < len(ds.songs))
+                    if scoped:
+                        kwargs['song_indices'] = used
+                identity_labels,stats=hand_label_cache.prepare(ds,limit=cap,workers=workers,progress=progress,**kwargs)
                 hand_cache_contract[split]=identity_labels
                 emit('runtime',stage='hand_label_cache_ready',split=split,**stats)
         if args.resume:
@@ -1107,15 +1141,8 @@ def _train(args):
         batch_order = parent['training_contract']['sampler']
     else:
         batch_order = AUDIO_LOCAL_BATCH_ORDER if args.sequence_policy == 'continuous_events_v1' else GLOBAL_BATCH_ORDER
-    from .batching import FULL_INPUT, resolve_layout, resume_cursor
-    batch_layout,source_batch_size,validation_batch_size=resolve_layout(
-        getattr(args,'batch_layout','auto'),args.batch_size,args.grad_accumulation,parent if args.resume else None)
-    args.batch_layout=batch_layout
     loader,sampler=_loader(dataset,args.batch_size,args.seed,True,device,order=batch_order,
         batch_layout=batch_layout,accumulation=args.grad_accumulation,source_batch_size=source_batch_size)
-    from .validation_sampling import POLICY as VALIDATION_POLICY,LEGACY as LEGACY_VALIDATION,coverage_report
-    validation_policy=parent['training_contract'].get('validation_sampling',LEGACY_VALIDATION) if args.resume else VALIDATION_POLICY
-    validation_loader=_validation_loader(validation,validation_batch_size,args.seed,device,args.validation_max_batches,validation_policy) if validation else None
     validation_coverage = getattr(validation_loader, 'validation_coverage', None)
     if validation is not None and validation_loader is None:
         validation_coverage = coverage_report(validation, [], validation_policy, maximum_batches=args.validation_max_batches)
@@ -1132,6 +1159,8 @@ def _train(args):
         loss_normalization="quality_weighted_token_mass_per_update_v1",cpu_threads=args.cpu_threads)
     if args.lr_decay_end_step:
         contract['lr_decay_end_step'] = args.lr_decay_end_step
+    if args.validation_every_saves != 1:
+        contract['validation_every_saves'] = args.validation_every_saves
     if prefix_plan:
         contract['generated_prefix_experiment'] = prefix_plan
     if not getattr(args,'quality_enabled',True): contract['quality_enabled']=False
@@ -1419,6 +1448,8 @@ def _train(args):
         if epoch_mass:state["last_loss"]=state["epoch_loss_sum"]/max(1.,epoch_mass)
     def checkpoint(improved=False):
         nonlocal inherited_best
+        emit('progress',stage='saving',epoch=state['epoch'] + int(state['batch_cursor'] > 0),
+             optimizer_steps=state['optimizer_steps'])
         save_started = time.perf_counter()
         flush_epoch()
         saved_config = config.to_dict()
@@ -1440,13 +1471,21 @@ def _train(args):
         elif hasattr(model,'hand_memory') and hand_validation_step==state['optimizer_steps']:
             payload['hand_memory_qualified']=list(getattr(model,'hand_qualified',()))
         save(artifacts[0],payload)
+        last_saved = time.perf_counter()
         if improved or not artifacts[1].exists():
-            save(artifacts[1], inherited_best if inherited_best is not None and not improved else payload)
+            if inherited_best is not None and not improved:
+                save(artifacts[1], inherited_best)
+            else:
+                # The same bytes already contain this step's RNG, optimizer
+                # and model. Avoid a second traversal and GPU-to-CPU transfer.
+                copy_checkpoint(artifacts[0], artifacts[1])
+        best_saved = time.perf_counter()
         inherited_best = None
         inference={key:value for key,value in payload.items() if key not in ("optimizer_state_dict","scaler_state_dict","rng_state")}
         inference["inference_only"]=True
         save(artifacts[2],inference)
         emit("checkpoint",path=str(artifacts[0]),epoch=state["epoch"],batch_cursor=state["batch_cursor"],optimizer_steps=state["optimizer_steps"],best_basis=best_basis,
+             last_sec=last_saved-save_started,best_sec=best_saved-last_saved,inference_sec=time.perf_counter()-best_saved,
              save_sec=time.perf_counter()-save_started)
     emit("runtime",stage="training",device=str(device),precision=precision,audio_backend=args.audio_backend,
         windows=len(dataset),validation_windows=len(validation) if validation else 0,model_config=config.to_dict(),
@@ -1508,6 +1547,8 @@ def _train(args):
     initial_steps = state['optimizer_steps']
     peak_batch = None
     for epoch in range(int(state["epoch"]),args.epochs):
+        steps_before_epoch = state['optimizer_steps']
+        saved_on_stop = False
         recent = RecentCudaTiming() if track_peak_batch else None
         sampler.set_epoch(epoch)
         cursor=int(state["batch_cursor"]) if epoch==state["epoch"] else 0
@@ -1714,11 +1755,18 @@ def _train(args):
                     gpu_peak_bytes=(torch.cuda.max_memory_allocated(device) if device.type=="cuda" else
                                     torch.xpu.max_memory_allocated(device) if device.type=='xpu' else 0),
                     **supervision_audit())
-            if boundary and finite and state["optimizer_steps"]%args.checkpoint_interval_steps==0:
+            # The epoch-end checkpoint already covers the final update.
+            # Save at a capped intermediate stop exactly once, too.
+            if (boundary and finite and batch_index+1<len(loader)
+                    and state["optimizer_steps"]%args.checkpoint_interval_steps==0):
                 improved=False
                 # Do not wait an entire multi-hour epoch to detect regression.
                 # Epoch-end validation below already covers its final update.
-                if validation_loader is not None and batch_index+1<len(loader):
+                periodic = state.get('mid_epoch_saves', 0) + 1
+                if args.validation_every_saves > 1:
+                    state['mid_epoch_saves'] = periodic
+                if (validation_loader is not None and args.validation_every_saves
+                        and periodic % args.validation_every_saves == 0):
                     validation_started=time.perf_counter()
                     emit('progress',stage='validation',epoch=epoch+1,total=len(validation_loader),
                          optimizer_steps=state['optimizer_steps'],scope='checkpoint',started_unix=time.time())
@@ -1742,12 +1790,13 @@ def _train(args):
                          validation_coverage=validation_coverage,improved=improved,
                          validation_sec=time.perf_counter()-validation_started,loss_scope='fixed_holdout')
                 checkpoint(improved)
+                saved_on_stop = bool(args.max_steps and state['update_attempts'] >= args.max_steps)
             if boundary and args.max_steps and state["update_attempts"]>=args.max_steps:
                 stop=True;break
             previous=time.perf_counter()
-        if state["optimizer_steps"] == initial_steps and state["batch_cursor"] > cursor:
+        if state["optimizer_steps"] == steps_before_epoch and state["batch_cursor"] > cursor and not epoch_mass:
             if stop or epoch + 1 == args.epochs:
-                raise RuntimeError('本次训练的更新全部跳过，未写入新的训练权重。请查看跳过原因。')
+                raise RuntimeError('本轮训练的更新全部跳过，未写入本轮训练权重。请查看跳过原因。')
             # An FP16 scaler can recover in the next epoch. Do not publish an
             # unchanged model or treat this empty epoch as validation evidence.
             emit('progress',stage='epoch_without_updates',epoch=epoch+1,update_attempts=state['update_attempts'])
@@ -1803,7 +1852,8 @@ def _train(args):
                 emit('runtime',stage='early_stopped',epoch=state['epoch'],best_loss=state['best_loss'],
                      reason='validation_no_improvement',patience=args.early_stopping_patience)
                 stop=True
-        elif stop:checkpoint()
+        elif stop and not saved_on_stop:
+            checkpoint()
         previous=time.perf_counter()
         if stop:break
     if not artifacts[0].exists():checkpoint()

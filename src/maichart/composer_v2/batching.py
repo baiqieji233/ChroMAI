@@ -1,4 +1,5 @@
 """Group fully prepared examples while preserving optimizer-update membership."""
+from contextvars import ContextVar
 from itertools import islice
 import math
 import torch
@@ -10,6 +11,11 @@ FULL_INPUT = 'full_input_v1'
 TARGET_ONLY = 'target_only_v1'
 CHOICES = ('auto', FULL_INPUT, TARGET_ONLY)
 
+# Scope this optimization to the particular source being sorted on this
+# loader thread. A nested preference draft and ordinary dataset reads must
+# still return complete samples.
+sorting_source = ContextVar('composer_full_input_sorting_source', default=None)
+
 
 class PreparedDataset:
     def __init__(self, source):
@@ -20,7 +26,10 @@ class PreparedDataset:
         return len(self.source)
 
     def __getitem__(self, index):
-        return self.items.pop(index)
+        item = self.items.pop(index)
+        if '_deferred_audio' in item:
+            self.source.finish_sorted_audio(item)
+        return item
 
 
 class FullInputBatchSampler:
@@ -55,11 +64,17 @@ class FullInputBatchSampler:
                 group = [int(index) for batch in source_batches for index in batch]
                 if not group:
                     break
-                self.prepared.items.update((index, self.prepared.source[index]) for index in group)
+                source = self.prepared.source
+                token = sorting_source.set(source if self.accumulation > 1 else None)
+                try:
+                    self.prepared.items.update((index, source[index]) for index in group)
+                finally:
+                    sorting_source.reset(token)
                 for source_batch in source_batches:
                     items = [self.prepared.items[int(index)] for index in source_batch]
                     if 'curve_counts' in items[0]:
                         preserve_curve_weights(items)
+                del items
                 group.sort(key=lambda index: len(self.prepared.items[index]['input_ids']))
                 for begin in range(0, len(group), self.batch_size):
                     yield group[begin:begin+self.batch_size]

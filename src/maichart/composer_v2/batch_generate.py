@@ -64,6 +64,9 @@ def _generate_one(item,index,**overrides):
         entry=dict(index=index,seed=item.seed,output=item.output,status='completed',
             report=str(output.with_suffix('.composer_v2.json')),events=metadata.get('events'),
             sha256=_digest(output),accepted_with_conflicts_count=metadata.get('accepted_with_conflicts_count',0))
+        strict = metadata.get('strict_inner')
+        if strict and strict.get('mode') in ('report', 'enforce'):
+            entry['strict_inner'] = {k: strict[k] for k in ('mode', 'confirmed', 'uncertain', 'status') if k in strict}
         if getattr(item, 'song_package', False):
             from .song_package import package_paths
             chart, audio = package_paths(item.audio, output)
@@ -132,6 +135,16 @@ def _parallel_chart(item,index,snapshot,digest,timing):
 def _record(report,entry,manifest):
     report['charts'].append(entry);report['charts'].sort(key=lambda row:row['index'])
     report['completed' if entry['status']=='completed' else 'failed']+=1
+    strict = entry.get('strict_inner')
+    if entry['status'] == 'completed' and strict:
+        counts = report.setdefault('strict_inner', dict(mode=strict['mode'], checked=0,
+                                                        failed=0, confirmed=0, uncertain=0))
+        if strict.get('status') == 'failed' or any(type(strict.get(k)) is not int for k in ('confirmed', 'uncertain')):
+            counts['failed'] += 1
+        else:
+            counts['checked'] += 1
+            counts['confirmed'] += strict['confirmed']
+            counts['uncertain'] += strict['uncertain']
     for row in report.get('chart_progress', []):
         if row['index'] == entry['index']:
             row.update(status=entry['status'], stage=entry['status'], progress=1.,
