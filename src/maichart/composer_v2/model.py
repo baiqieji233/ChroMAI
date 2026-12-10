@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from .defaults import AUDIO_WRITING_POLICIES
-from maichart.levare.family import CONTINUOUS_FAMILIES, LEVARE_FAMILIES
+from maichart.levare.family import CONTINUOUS_FAMILIES, LEVARE_FAMILIES, LEVARE_V2_FAMILY
 
 
 @dataclass
@@ -46,7 +46,10 @@ class ComposerV2Config:
     levare_action_grounding: bool = False
     levare_action_selection: bool = False
     levare_phrase_codes: bool = False
+    levare_parallel_sweeps: bool = False
     def __post_init__(self):
+        if type(self.levare_parallel_sweeps) is not bool or self.levare_parallel_sweeps and self.family != LEVARE_V2_FAMILY:
+            raise ValueError('并行扫键学习需要 Levare v2')
         if type(self.levare_phrase_codes) is not bool or self.levare_phrase_codes and self.family not in LEVARE_FAMILIES:
             raise ValueError('Unlabelled phrase codes require Levare')
         if type(self.levare_action_selection) is not bool or self.levare_action_selection and not self.levare_action_grounding:
@@ -113,6 +116,8 @@ class ComposerV2Config:
             value.pop('levare_action_selection')
         if not self.levare_phrase_codes:
             value.pop('levare_phrase_codes')
+        if not self.levare_parallel_sweeps:
+            value.pop('levare_parallel_sweeps')
         return value
     @classmethod
     def from_dict(cls,value):return cls(**{'condition_policy':'level_only_v1','sequence_policy':'window_v1','audio_layers':2,

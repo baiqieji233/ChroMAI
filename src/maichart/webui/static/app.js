@@ -1305,7 +1305,9 @@ function composerV2TrainingView(task) {
     if (relations) {
       const descriptions = {return_in_two:"隔一个音回到原键", ring_continuation:"沿外圈同向移动",
         turn_back:"反向折返", same_key:"连续同键", slide:"Slide", hold:"Hold", touch:"Touch",
-        chord:"多押", axis_return:"跨键后回到原键", same_direction:"同向等距移动"};
+        chord:"多押", axis_return:"跨键后回到原键", same_direction:"同向等距移动",
+        paired_sweep:"双押同向扫", counter_sweep:"双押反向扫", paired_turn:"双押双线折返",
+        anchored_sweep:"双押定点加扫" };
       const rows = Object.entries(descriptions).filter(([field]) => Object.hasOwn(relations,field))
         .map(([field,label]) => {
           const data = relations[field];
@@ -4737,7 +4739,7 @@ function updateTrainingControls() {
   if (intentNote) {
     intentNote.hidden = !levare;
     intentNote.textContent = groupFamily
-      ? "Levare v2 集成全曲构思和配置组学习。模型会结合节奏、键位和星轨关系，学习一组动作怎样延续或变化。"
+      ? "Levare v2 集成全曲构思和配置组学习。从头训练或全参数微调时会学习双押的同向扫、反向扫、折返与定点加扫。旧检查点断点续训沿用原有能力。"
       : "Levare v1 会从音乐和谱面学习全曲构思。";
   }
   for (const id of ["MusicalContext", "MusicalContextProbability", "TimingRecovery"]) {

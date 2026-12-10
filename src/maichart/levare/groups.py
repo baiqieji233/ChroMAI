@@ -3,7 +3,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .group_data import (WIDTH, HISTORY, INDEX, SHAPE, DYNAMICS, RELATIONS, INTERACTIONS)
+from .group_data import (WIDTH, HISTORY, INDEX, SHAPE, DYNAMICS, RELATIONS, INTERACTIONS,
+                         PARALLEL_INDEX, PARALLEL_WIDTH, PARALLEL_RELATIONS, PARALLEL_MOTION)
 from .phrase_codes import nucleus
 from maichart.composer_v2.motion_writing import PATHS
 
@@ -13,6 +14,37 @@ CHOICES = 3
 KINDS = ('tap', 'hold', 'slide', 'touch', 'touch_hold')
 SHAPES = tuple('slide_' + shape for shape in PATHS)
 ACTION_WIDTH = 8 + len(KINDS) + len(SHAPES)
+
+
+def expand_group_weights(state, model):
+    """Copy existing channels when a legacy v2 checkpoint starts a fine-tune."""
+    prefix = 'levare_group.'
+    expanded = dict(state)
+    reference = model.levare_group.state_dict()
+    # New encoder inputs and teacher inputs have zero initial influence.
+    for name, old_columns in (
+        ('encoder.0.weight', [*range(WIDTH-1), PARALLEL_INDEX['valid']]),
+        ('motion.weight', [*range(len(SHAPE)),
+                           *range(len(SHAPE)+len(PARALLEL_MOTION), reference['motion.weight'].size(1))]),
+    ):
+        old = state[prefix + name]
+        new = old.new_zeros(reference[name].shape)
+        new[:, old_columns] = old
+        expanded[prefix + name] = new
+    for head, first, extra in (
+        ('recognize', len(SHAPE), len(PARALLEL_MOTION)),
+        ('forecast', len(RELATIONS), len(PARALLEL_RELATIONS)),
+        ('execute', len(RELATIONS), len(PARALLEL_RELATIONS)),
+        ('read_motion', len(RELATIONS), len(PARALLEL_RELATIONS)),
+    ):
+        for suffix in ('weight', 'bias'):
+            name = f'{head}.{suffix}'
+            old = state[prefix + name]
+            new = reference[name].detach().to(old).clone()
+            new[:first] = old[:first]
+            new[first+extra:] = old[first:]
+            expanded[prefix + name] = new
+    return expanded
 
 
 def _step_targets(rows):
@@ -37,11 +69,15 @@ class ConfigurationGroups(nn.Module):
     future groups but its codes are used only in explicitly scheduled exercises.
     """
 
-    def __init__(self, width):
+    def __init__(self, width, *, parallel_sweeps=False):
         super().__init__()
         self.register_buffer('updates', torch.zeros((), dtype=torch.long))
         self.progress = 0.
-        self.encoder = nn.Sequential(nn.Linear(WIDTH, 96), nn.GELU(), nn.Linear(96, LATENT))
+        self.parallel_sweeps = parallel_sweeps
+        self.relations = (*RELATIONS, *PARALLEL_RELATIONS) if parallel_sweeps else RELATIONS
+        self.shapes = (*SHAPE, *PARALLEL_MOTION) if parallel_sweeps else SHAPE
+        self.encoder = nn.Sequential(nn.Linear(PARALLEL_WIDTH if parallel_sweeps else WIDTH, 96),
+                                     nn.GELU(), nn.Linear(96, LATENT))
         self.membership = nn.Linear(LATENT, TRACKS)
         self.boundary = nn.Linear(LATENT, TRACKS)
         self.music = nn.Linear(width, LATENT)
@@ -49,23 +85,40 @@ class ConfigurationGroups(nn.Module):
                                      nn.GELU(), nn.Linear(96, 96), nn.GELU())
         self.propose = nn.Linear(96, CHOICES * LATENT)
         self.rank = nn.Linear(96, CHOICES + 1)
-        self.recognize = nn.Linear(LATENT, len(SHAPE))
+        self.recognize = nn.Linear(LATENT, len(self.shapes))
         self.interactions = nn.Linear(LATENT, len(INTERACTIONS))
         self.timing = nn.Linear(LATENT, len(DYNAMICS))
-        self.forecast = nn.Linear(96, len(RELATIONS) + len(INTERACTIONS))
-        self.motion = nn.Linear(len(SHAPE) + len(INTERACTIONS), LATENT, bias=False)
+        self.forecast = nn.Linear(96, len(self.relations) + len(INTERACTIONS))
+        self.motion = nn.Linear(len(self.shapes) + len(INTERACTIONS), LATENT, bias=False)
         self.teacher = nn.Sequential(nn.Linear(3 * LATENT, 64), nn.GELU(), nn.Linear(64, LATENT))
-        self.execute = nn.Linear(LATENT, len(RELATIONS) + len(DYNAMICS))
-        self.read_motion = nn.Linear(LATENT, len(RELATIONS) + len(INTERACTIONS))
+        self.execute = nn.Linear(LATENT, len(self.relations) + len(DYNAMICS))
+        self.read_motion = nn.Linear(LATENT, len(self.relations) + len(INTERACTIONS))
         self.action = nn.Linear(LATENT, ACTION_WIDTH)
         self.write = nn.Linear(96 + LATENT, width, bias=False)
         nn.init.zeros_(self.write.weight)
-        for name, fields in [('relation_ids', RELATIONS), ('time_ids', DYNAMICS),
+        indices = PARALLEL_INDEX if parallel_sweeps else INDEX
+        entry_fields = ('tap', 'chord', 'holding', 'tracing', 'waiting',
+                        'clockwise', 'counterclockwise', 'distance', 'seconds_gap')
+        if parallel_sweeps:
+            entry_fields += ('pair_step_low', 'pair_step_high')
+        for name, fields in [('relation_ids', self.relations), ('time_ids', DYNAMICS),
+                             ('shape_ids', self.shapes),
                              ('interaction_ids', INTERACTIONS),
                              ('action_ids', KINDS + SHAPES),
-                             ('entry_ids', ('tap', 'chord', 'holding', 'tracing', 'waiting',
-                                            'clockwise', 'counterclockwise', 'distance', 'seconds_gap'))]:
-            self.register_buffer(name, torch.tensor([INDEX[f] for f in fields]), persistent=False)
+                             ('entry_ids', entry_fields)]:
+            self.register_buffer(name, torch.tensor([indices[f] for f in fields]), persistent=False)
+        self.register_buffer('relation_outputs', torch.tensor([self.shapes.index(k) for k in self.relations]),
+                             persistent=False)
+
+    def _shape_targets(self, facts):
+        return facts.index_select(-1, self.shape_ids) if self.parallel_sweeps else facts[..., :len(SHAPE)]
+
+    def _shape_labels(self, values):
+        if not self.parallel_sweeps:
+            return values
+        # The two signed steps are scalar input/intent features. Map them to
+        # [0,1] for the shape readout without discarding counterclockwise steps.
+        return torch.cat((values[..., :-2], (values[..., -2:] + 1.) * .5), -1)
 
     def initialize_reader(self, examples, seed):
         """Fit the new post-event reader without moving the inherited writer.
@@ -83,7 +136,7 @@ class ConfigurationGroups(nn.Module):
                    reader.motion, reader.teacher, reader.action)
         parameters = [param for module in modules for param in module.parameters()]
         optimizer = torch.optim.AdamW(parameters, lr=.003)
-        targets = torch.cat((examples[:, :len(SHAPE)],
+        targets = torch.cat((reader._shape_labels(reader._shape_targets(examples)),
                              examples.index_select(1, reader.interaction_ids)), 1).clamp(0., 1.)
         positive = ((len(examples) - targets.sum(0)) / targets.sum(0).clamp_min(1.)).clamp(1., 12.)
         for _ in range(192):
@@ -117,7 +170,7 @@ class ConfigurationGroups(nn.Module):
         alone. Music and longer context refine both parts during normal training.
         """
         with torch.no_grad():
-            keep = prefixes[:, -1, INDEX['valid']].bool()
+            keep = prefixes[:, -1, -1].bool()
             if keep.sum() < 16:
                 return
             rows = examples[keep]
@@ -187,11 +240,11 @@ class ConfigurationGroups(nn.Module):
     def masked_recognition(self, facts, valid=None, *, breakdown=False):
         """Check a completed movement without feeding its answer bits back in."""
         labels = facts.index_select(-1, self.relation_ids).gt(.5)
-        eligible = labels.any(-1) & facts[..., INDEX['valid']].bool()
+        eligible = labels.any(-1) & facts[..., -1].bool()
         if valid is not None:
             eligible &= valid
         masked = facts.index_fill(-1, self.relation_ids, 0.)
-        scores = self.recognize(self.encoder(masked)).index_select(-1, self.relation_ids)
+        scores = self.recognize(self.encoder(masked)).index_select(-1, self.relation_outputs)
         best = scores.argmax(-1, keepdim=True)
         matches = labels.gather(-1, best).squeeze(-1)
         counts = torch.stack(((matches & eligible).sum(), eligible.sum()))
@@ -199,8 +252,8 @@ class ConfigurationGroups(nn.Module):
             return counts
         # Multiple relations can coexist. Each goes into its own denominator,
         # but only the top-scoring one can count as a hit for that event.
-        present = (labels & eligible[..., None]).reshape(-1, len(RELATIONS))
-        hits = present & (best.reshape(-1, 1) == torch.arange(len(RELATIONS), device=facts.device))
+        present = (labels & eligible[..., None]).reshape(-1, len(self.relations))
+        hits = present & (best.reshape(-1, 1) == torch.arange(len(self.relations), device=facts.device))
         return torch.cat((counts, hits.sum(0), present.sum(0)))
 
     def validation_counts(self, batch, choices=None, *, breakdown=False):
@@ -271,7 +324,7 @@ class ConfigurationGroups(nn.Module):
         # absolute pads or chart density identify the demonstration. Relative
         # wait/trace contacts remain observable. The writer still gets time.
         interaction = truth.index_select(-1, self.interaction_ids).clamp(0., 1.)
-        shape = torch.cat((truth[..., :len(SHAPE)], interaction), -1)
+        shape = torch.cat((self._shape_targets(truth), interaction), -1)
         current = self.motion(shape)
         following = F.pad(current[:, 1:], (0, 0, 0, 1))
         alive = (1. - self.boundary(current).float().sigmoid().mean(-1)) * (weight > 0)
@@ -348,24 +401,28 @@ class ConfigurationGroups(nn.Module):
 
         # Explicit recognition and continuation probes. No predicted hand is
         # promoted to an observed label. Common membership is permutation free.
-        shape = binary(self.recognize(current), truth[..., :len(SHAPE)].clamp(0., 1.))
+        shape = binary(self.recognize(current), self._shape_labels(self._shape_targets(truth)).clamp(0., 1.))
         recognition = shape + distance(self.timing(current), time)
         previous = membership[:, HISTORY-1:-1]
         shared = previous * membership[:, HISTORY:] * (1.-close[:, HISTORY:])
         link = 1. - (1.-shared).prod(-1)
         connected = (relation[..., :4].amax(-1) > 0) | (interaction[..., :3].amax(-1) > 0)
+        overlap = interaction[..., :3].amax(-1)
+        if self.parallel_sweeps:
+            paired = relation[..., len(RELATIONS):].amax(-1)
+            connected |= paired.bool()
+            overlap = torch.maximum(overlap, paired)
         separated = (truth[..., INDEX['gap_change']] > .65) & ~connected
         edge_weight = weight * (connected | separated) * batch['levare_group_facts'][:, HISTORY-1:-1, -1]
         continuity = _average((link - connected.float()).square(), edge_weight)
         # A trajectory can intersect a concurrent tap chain. Supervise the
         # union of memberships, not an absolute hand or a named style.
-        overlap = interaction[..., :3].amax(-1)
         count = membership[:, HISTORY:].sum(-1)
         occupancy = _average((count - 1. - overlap).square(), weight)
         recognition = _average(recognition, weight) + continuity + .1 * occupancy
 
         forecast = self.forecast(hidden[:, :-1])
-        future_moves, future_contact = forecast.split([len(RELATIONS), len(INTERACTIONS)], -1)
+        future_moves, future_contact = forecast.split([len(self.relations), len(INTERACTIONS)], -1)
         recognition = recognition + _average(binary(future_moves, relation), weight)
         contact_weight = weight * (1 + 3 * interaction.amax(-1))
         contact = _average(binary(self.interactions(current), interaction)

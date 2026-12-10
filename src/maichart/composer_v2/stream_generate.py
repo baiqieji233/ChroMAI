@@ -964,6 +964,8 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         dataset_type = levare_dataset(family)
         song.stream_cache_key = _song_cache_key(song)
     dataset=dataset_type.__new__(dataset_type)
+    if getattr(config, 'levare_parallel_sweeps', False):
+        dataset.parallel_sweeps = True
     if levare:
         dataset.cache_dir = getattr(args, 'cache_dir', None)
     dataset.codec=codec;dataset.max_tokens=config.max_tokens;dataset.history_beats=config.history_beats

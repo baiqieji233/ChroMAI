@@ -430,8 +430,9 @@ def _validate(model,loader,device,precision,maximum):
     has_groups = hasattr(model, 'levare_group')
     if has_groups:
         group_totals = torch.zeros(1 + len(GROUP_LOSSES), device=device)
-        from maichart.levare.groups import CHOICES, RELATIONS
-        recognized = torch.zeros(2 + 2 * len(RELATIONS) + CHOICES, device=device, dtype=torch.long)
+        from maichart.levare.groups import CHOICES
+        relations = model.levare_group.relations
+        recognized = torch.zeros(2 + 2 * len(relations) + CHOICES, device=device, dtype=torch.long)
     future_configuration_numerator=torch.zeros((),device=device)
     if has_intent:
         intent_totals = torch.zeros(len(intent_policy.METRICS), device=device)
@@ -534,10 +535,10 @@ def _validate(model,loader,device,precision,maximum):
     if has_groups:
         supervised, *values = group_totals.tolist()
         hits, eligible, *detail = recognized.tolist()
-        n = len(RELATIONS)
-        relations = {name: dict(hits=detail[i], total=detail[n+i]) for i, name in enumerate(RELATIONS)}
+        n = len(relations)
+        breakdown = {name: dict(hits=detail[i], total=detail[n+i]) for i, name in enumerate(relations)}
         model.validation_intent_metrics.update(validation_group_hits=hits, validation_group_examples=eligible,
-                                               validation_group_choices=detail[2*n:], validation_group_relations=relations)
+                                               validation_group_choices=detail[2*n:], validation_group_relations=breakdown)
         model.validation_intent_metrics['validation_levare_group_mass'] = supervised
         model.validation_intent_metrics.update({
             'validation_' + key: value / supervised if supervised else None
@@ -959,10 +960,18 @@ def _train(args):
     if family in LEVARE_FAMILIES:
         selection = (not (args.resume or phrase_training) or parent_model.get('levare_action_selection', False))
         grounded = parent_model.get('levare_action_grounding', False) if phrase_training else True
+        parallel_sweeps = family == LEVARE_V2_FAMILY and (
+            parent_model.get('levare_parallel_sweeps', False)
+            or (not args.resume and args.finetune_scope == 'all'))
         config = ComposerV2Config.from_dict(dict(config.to_dict(), family=family, levare_action_grounding=grounded,
-            levare_action_selection=selection, levare_phrase_codes=phrase_training or parent_model.get('levare_phrase_codes', False)))
+            levare_action_selection=selection, levare_phrase_codes=phrase_training or parent_model.get('levare_phrase_codes', False),
+            levare_parallel_sweeps=parallel_sweeps))
     parent_config = ComposerV2Config.from_dict(parent.get('model_config') or parent.get('config')).to_dict() if parent else None
     comparable_config = dict(config.to_dict())
+    parallel_migration = bool(parent and config.levare_parallel_sweeps
+                              and not parent_config.get('levare_parallel_sweeps'))
+    if parallel_migration:
+        comparable_config.pop('levare_parallel_sweeps')
     if group_migration:
         comparable_config['family'] = LEVARE_V1_FAMILY
     phrase_migration = bool(phrase_training and not parent_config.get('levare_phrase_codes', False))
@@ -1033,6 +1042,8 @@ def _train(args):
             options['intent_policy'] = args.intent_policy
     if config.levare_action_selection:
         options['landmark_actions'] = True
+    if config.levare_parallel_sweeps:
+        options['parallel_sweeps'] = True
     if phrase_training:
         options.update(free_phrase_targets=True, validate_fixed_vocabulary=True, full_sources_only=True)
     train_options=dict(options)
@@ -1207,7 +1218,8 @@ def _train(args):
                 group_horizon = parent_contract.get('levare', {}).get('group_horizon')
                 if type(group_horizon) is not int or group_horizon < 1:
                     raise ValueError('Levare v2 配置组学习进度缺失，请用微调在新目录训练。')
-            contract['levare'].update(architecture=3, group_policy='configuration_groups_v1',
+            contract['levare'].update(architecture=3, group_policy=(
+                'configuration_groups_v2' if config.levare_parallel_sweeps else 'configuration_groups_v1'),
                                       group_horizon=group_horizon)
             # A v1 upgrade starts with a randomly initialized reader. Give
             # only these new parameters a bounded warm start. A later v2
@@ -1269,6 +1281,9 @@ def _train(args):
     flash_policy=configure_decoder_flash_attention(model,flash,device)
     if parent:
         parent_state = parent['model_state_dict']
+        if parallel_migration and not group_migration:
+            from maichart.levare.groups import expand_group_weights
+            parent_state = expand_group_weights(parent_state, model)
         if vocabulary_changed:
             parent_state = _extend_vocabulary_state(model, parent_state, parent_vocab_size)
         if group_migration or phrase_migration or selector_migration or grounding_migration or migration or onset_migration or structure_migration or curve_migration or music_migration or depth_migration or future_migration or spatial_migration or intent_migration or hand_migration:

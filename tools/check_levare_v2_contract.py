@@ -98,10 +98,12 @@ def check(root):
     inspected = inspect_payload(exported)
     assert inspected['valid'] and not inspected['can_resume'], inspected['error']
     assert inspected['family'] == v2 and inspected['schema'] == schema_for(v2)
+    assert inspected['config']['levare_parallel_sweeps'] is True
     assert inspected['generation_capabilities']['configuration_groups']
     assert inspected['training_capabilities']['levare_group_updates'] == 3
     assert inspected['config']['intensity_policy'] == 'rate_curve_enhanced_v1'
     assert inspected['training_contract']['slide_route_learning'] == 'route_mix_v1'
+    assert inspected['training_contract']['levare']['group_policy'] == 'configuration_groups_v2'
     assert inspected['parameter_audit']['levare_group_parameters'] > 0
     assert inspected['parameter_audit']['levare_group_base_lr'] == .0001
     assert inspected['supervision_audit']['levare_losses']['levare_group_mass'] > 0

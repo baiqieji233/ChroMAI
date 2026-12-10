@@ -185,6 +185,8 @@ def teacher_forced(args):
                 'local_audio_block_beats','future_configuration_policy','spatial_policy','hand_plan_policy'):
         options[key] = getattr(config, key)
     from . import chart_dialect
+    if config.levare_parallel_sweeps:
+        options['parallel_sweeps'] = True
     options['dialect_policy'] = contract.get('chart_dialect', chart_dialect.LEGACY_STRICT_POLICY)
     from .difficulty import FITTED_SOURCES, make_scorer, resolve_selection
     selection = resolve_selection(parent=contract, resume=True)

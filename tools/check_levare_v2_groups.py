@@ -20,11 +20,12 @@ from maichart.levare.group_data import (
 from check_levare_v2_contract import fixture
 
 
-def contacts(text, division=16, bpm=120):
+def contacts(text, division=16, bpm=120, *, parallel_sweeps=False):
     clock = TempoClock([EventTempo(Fraction(0), bpm)], 0.)
     notes = [EventPoint(Fraction(i * 4, division), t) for i, t in enumerate(text) if t]
-    rows = observations(notes, clock)
-    np.testing.assert_array_equal(rows, _unpack(_pack(rows)))
+    rows = observations(notes, clock, parallel_sweeps=parallel_sweeps)
+    np.testing.assert_array_equal(rows, _unpack(_pack(rows, parallel_sweeps=parallel_sweeps),
+                                               parallel_sweeps=parallel_sweeps))
     return rows
 
 
@@ -58,15 +59,17 @@ def check_relationships():
     assert contacts(['1-5[8:1]/4-8[8:1]'])[0, INDEX['overlap']] == 1
 
 
-def check_model(root):
+def check_model(root, parallel_sweeps=False):
     torch.set_num_threads(1)
     torch.manual_seed(51)
     data = LevareV2Dataset(fixture(root), cache_dir=root/'cache', audio_backend='native',
-                           max_tokens=256, landmark_actions=True, training_window_events=8)
+                           max_tokens=256, landmark_actions=True, training_window_events=8,
+                           parallel_sweeps=parallel_sweeps)
     cfg = ComposerV2Config(d_model=32, nhead=4, layers=2, dim_feedforward=64,
                            audio_layers=1, song_layers=1, dropout=0., audio_backend='native',
                            sequence_policy='continuous_events_v1', family='levare_v2',
-                           levare_action_grounding=True, levare_action_selection=True, max_tokens=256)
+                           levare_action_grounding=True, levare_action_selection=True, max_tokens=256,
+                           levare_parallel_sweeps=parallel_sweeps)
     model = build_model(cfg, data.codec)
     # Every cold-start task uses real neighbouring events from the same
     # approved prefix. Initializing the new heads must not consume main RNG.
@@ -92,8 +95,8 @@ def check_model(root):
         group = model.levare_group
         # Vary speed independently of shape. The complete future is available
         # only to this demonstration reader, never to the automatic selector.
-        rows = torch.from_numpy(np.stack((contacts('123', 32), contacts('121', 32),
-                                          contacts('123', 24)))).float()
+        rows = torch.from_numpy(np.stack([contacts(text, division, parallel_sweeps=parallel_sweeps)
+                                          for text, division in [('123', 32), ('121', 32), ('123', 24)]])).float()
         demonstrated = group._demonstration(rows, torch.ones(3, 3))
         torch.testing.assert_close(demonstrated[0], demonstrated[2])
         assert torch.dist(demonstrated[0, 0], demonstrated[1, 0]) > 0
@@ -177,12 +180,30 @@ def check_model(root):
         expected = group(direct, plan)['delta']
         for i, end in enumerate(timeline.ends):
             torch.testing.assert_close(original[:, size-1+end], expected[:, i], rtol=1.e-5, atol=1.e-6)
+        if parallel_sweeps:
+            from maichart.levare.group_data import PARALLEL_INDEX
+            points = [EventPoint(prefix[-1].beat + Fraction(i + 1, 8), text)
+                      for i, text in enumerate(('2/4', '3/5', '4/6'))]
+            stream = data.build_stream(song, prefix, prefix[-1].beat)
+            inputs = collate_stream([stream])
+            twin = StreamingGroups(stream['_group_snapshot'], data.codec, song.clock, group, inputs, plan)
+            ids = data.codec.encode_points(points)
+            twin.read(ids, len(stream['input_ids']), len(stream['input_ids'])-1)
+            paired = PARALLEL_INDEX['paired_sweep']
+            assert twin.rows[-1][0, -1, paired] == 1
+            rewrite = [*points[:2], EventPoint(points[-1].beat, '2/4')]
+            twin.read(data.codec.encode_points(rewrite), len(stream['input_ids']), len(stream['input_ids'])-1)
+            assert twin.rows[-1][0, -1, paired] == 0
+            assert twin.rows[-1][0, -1, PARALLEL_INDEX['paired_turn']] == 1
 
 
 if __name__ == '__main__':
     if len(sys.argv) == 2:
         check_relationships()
         check_model(Path(sys.argv[1]))
+        extra = Path(sys.argv[1]) / 'parallel'
+        extra.mkdir()
+        check_model(extra, parallel_sweeps=True)
         print('Levare v2 group checks passed')
     else:
         # Release memory-mapped audio before Windows cleans up the directory.

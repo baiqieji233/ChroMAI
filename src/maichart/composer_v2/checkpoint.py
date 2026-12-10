@@ -109,8 +109,12 @@ def _group_updates(family, model_fields, weights, errors):
         errors.append('Levare v2 缺少配置组权重或模型宽度无效')
         return 0
     from maichart.levare.groups import ConfigurationGroups
+    parallel = model_fields.get('levare_parallel_sweeps', False)
+    if type(parallel) is not bool:
+        errors.append('Levare v2 并行扫键设置无效')
+        return 0
     with torch.device('meta'):
-        expected = ConfigurationGroups(width).state_dict()
+        expected = ConfigurationGroups(width, parallel_sweeps=parallel).state_dict()
     if supplied.keys() != expected.keys() or any(
         not isinstance(supplied[k], torch.Tensor) or supplied[k].shape != v.shape
         for k, v in expected.items()
@@ -318,7 +322,8 @@ def inspect_payload(payload):
         if family == LEVARE_V2_FAMILY:
             levare = saved_training.get('levare')
             resume = (resume and isinstance(levare, dict)
-                      and levare.get('group_policy') == 'configuration_groups_v1'
+                      and levare.get('group_policy') == ('configuration_groups_v2'
+                          if model_fields.get('levare_parallel_sweeps') else 'configuration_groups_v1')
                       and type(levare.get('group_horizon')) is int and levare['group_horizon'] > 0)
     return dict(schema=payload.get("schema"),family=payload.get("family"),model_family=payload.get("family"),
         valid=not errors,can_generate=not errors,can_init=not errors,can_train=not errors,can_resume=bool(resume),

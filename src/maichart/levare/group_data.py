@@ -22,6 +22,7 @@ from .cache import read_or_build
 from .data import LevareDataset, _quality_curve
 
 SCHEMA = 'levare_group_facts_v3'
+PARALLEL_SCHEMA = 'levare_group_facts_v4'
 # Local receptive field, independent of musical boundaries. Active routes and
 # running history are carried separately for as long as they are relevant.
 HISTORY = 8
@@ -43,6 +44,12 @@ RELATIONS = ('return_in_two', 'ring_continuation', 'turn_back', 'same_key',
              'slide', 'hold', 'touch', 'chord', 'axis_return', 'same_direction')
 DYNAMICS = ('seconds_gap', 'beat_gap', 'tempo', 'wait', 'duration', 'distance',
             'wait_progress', 'trace_progress', 'speed', 'skip_distance')
+PARALLEL_RELATIONS = ('paired_sweep', 'counter_sweep', 'paired_turn', 'anchored_sweep')
+PARALLEL_MOTION = (*PARALLEL_RELATIONS, 'pair_step_low', 'pair_step_high')
+# Keep old column positions. Both layouts end in a validity indicator.
+PARALLEL_INDEX = {**INDEX, **{name: WIDTH - 1 + i for i, name in enumerate(PARALLEL_MOTION)},
+                  'valid': WIDTH - 1 + len(PARALLEL_MOTION)}
+PARALLEL_WIDTH = len(PARALLEL_INDEX)
 
 
 @dataclass(frozen=True)
@@ -72,6 +79,8 @@ class History:
     count: int = 0
     totals: tuple = (0., 0., 0.)
     density: float = 0.
+    tap_pair: tuple = ()
+    pair_steps: tuple = ()
 
 
 @lru_cache(maxsize=16384)
@@ -147,13 +156,61 @@ def _step(a, b):
     return (b - a + 4) % 8 - 4
 
 
-def observe(previous, point, clock):
+@lru_cache(maxsize=784)
+def _pair_steps(before, after):
+    """Match the unordered pads only when the locally shortest link is unique."""
+    direct = tuple(_step(a, b) for a, b in zip(before, after))
+    crossed = tuple(_step(a, b) for a, b in zip(before, reversed(after)))
+    direct_distance, crossed_distance = sum(map(abs, direct)), sum(map(abs, crossed))
+    if direct_distance == crossed_distance:
+        return (), after
+    steps, ordered = (direct, after) if direct_distance < crossed_distance else (crossed, after[::-1])
+    if max(map(abs, steps)) > 2 or not any(steps):
+        return (), after
+    return steps, ordered
+
+
+def _paired_motion(row, previous, pads, gap):
+    # Mixed chords, rests and long jumps carry no positive evidence about
+    # two lines of taps. No assumed L/R assignment survives an uncertain link.
+    if (len(pads) != 2 or not row[INDEX['tap']]
+            or max(row[INDEX[k]] for k in ('slide', 'hold', 'touch', 'touch_hold'))):
+        return (), ()
+    pair = tuple(int(p[1]) for p in pads)
+    if not previous.tap_pair or not 0 < gap <= .35:
+        return pair, ()
+    steps, pair = _pair_steps(previous.tap_pair, pair)
+    if not steps:
+        return pair, ()
+    low, high = sorted(steps)
+    row[PARALLEL_INDEX['pair_step_low']] = low / 2
+    row[PARALLEL_INDEX['pair_step_high']] = high / 2
+    prior = previous.pair_steps
+    if not prior or not .5 <= gap / previous.gap <= 2.:
+        return pair, steps
+    a, b = (p * s for p, s in zip(prior, steps))
+    if a > 0 and b > 0:
+        row[PARALLEL_INDEX['paired_sweep' if low * high > 0 else 'counter_sweep']] = 1
+    elif a < 0 and b < 0:
+        row[PARALLEL_INDEX['paired_turn']] = 1
+    elif any(p == s == 0 and prior[1-i] * steps[1-i] > 0
+             for i, (p, s) in enumerate(zip(prior, steps))):
+        row[PARALLEL_INDEX['anchored_sweep']] = 1
+    return pair, steps
+
+
+def observe(previous, point, clock, *, parallel_sweeps=False):
     """One immutable transition. Route progress is evidence, not a hard judgement."""
     second = clock.at(point.beat)
     bpm = float(clock.bpm(point.beat))
     template, key, starts, pads = _describe(point.note_text, bpm)
-    row = template.copy()
+    if parallel_sweeps:
+        row = np.zeros(PARALLEL_WIDTH, dtype=np.float32)
+        row[:WIDTH-1], row[-1] = template[:-1], template[-1]
+    else:
+        row = template.copy()
     gap = max(0., second - previous.second) if previous.beat is not None else 0.
+    pair, pair_steps = _paired_motion(row, previous, pads, gap) if parallel_sweeps else ((), ())
     row[INDEX['tempo']] = math.log1p(bpm / 120)
     row[INDEX['seconds_gap']] = math.log1p(10 * gap)
     if previous.beat is not None:
@@ -237,21 +294,22 @@ def observe(previous, point, clock):
     row[INDEX['prior_slide_share']:INDEX['prior_slide_share']+3] = np.asarray(totals) / count
     # Use the same precision for cached rows, streaming and rollback.
     return History(point.beat, second, key, previous.key, step, gap, run, tuple(active),
-                   count, totals, density), row.clip(-8, 8).astype(np.float16)
+                   count, totals, density, pair, pair_steps), row.clip(-8, 8).astype(np.float16)
 
 
-def observations(points, clock):
+def observations(points, clock, *, parallel_sweeps=False):
     state = History()
-    rows = np.zeros((len(points), WIDTH), dtype=np.float16)
+    rows = np.zeros((len(points), PARALLEL_WIDTH if parallel_sweeps else WIDTH), dtype=np.float16)
     for i, point in enumerate(points):
-        state, rows[i] = observe(state, point, clock)
+        state, rows[i] = observe(state, point, clock, parallel_sweeps=parallel_sweeps)
     return rows
 
 
-def _pack(rows):
+def _pack(rows, *, parallel_sweeps=False):
     # Lossless for binary fields. Store the other columns as half precision.
-    return dict(binary=np.packbits(rows[:, BINARY].astype(np.uint8), axis=1),
-                scalar=rows[:, SCALAR].copy())
+    binary, scalar = _columns(parallel_sweeps)
+    return dict(binary=np.packbits(rows[:, binary].astype(np.uint8), axis=1),
+                scalar=rows[:, scalar].copy())
 
 
 BINARY = tuple([*range(len(EVENT_FIELDS)), INDEX['clockwise'], INDEX['counterclockwise'],
@@ -261,10 +319,19 @@ BINARY = tuple([*range(len(EVENT_FIELDS)), INDEX['clockwise'], INDEX['counterclo
 SCALAR = tuple(i for i in range(WIDTH) if i not in BINARY)
 
 
-def _unpack(values):
-    rows = np.empty((len(values['scalar']), WIDTH), dtype=np.float16)
-    rows[:, BINARY] = np.unpackbits(values['binary'], axis=1, count=len(BINARY))
-    rows[:, SCALAR] = values['scalar']
+PARALLEL_BINARY = (*BINARY[:-1], *(PARALLEL_INDEX[k] for k in PARALLEL_RELATIONS), PARALLEL_INDEX['valid'])
+PARALLEL_SCALAR = tuple(i for i in range(PARALLEL_WIDTH) if i not in PARALLEL_BINARY)
+
+
+def _columns(parallel_sweeps):
+    return (PARALLEL_BINARY, PARALLEL_SCALAR) if parallel_sweeps else (BINARY, SCALAR)
+
+
+def _unpack(values, *, parallel_sweeps=False):
+    binary, scalar = _columns(parallel_sweeps)
+    rows = np.empty((len(values['scalar']), len(binary) + len(scalar)), dtype=np.float16)
+    rows[:, binary] = np.unpackbits(values['binary'], axis=1, count=len(binary))
+    rows[:, scalar] = values['scalar']
     return rows
 
 
@@ -272,7 +339,8 @@ def group_item(rows, begin, end, clock, cursor, points, item, codec):
     length = end - begin
     start = max(0, begin - HISTORY)
     # One additional query after the last event for EOS or the next event.
-    facts = np.zeros((HISTORY + length, WIDTH), dtype=np.float32)
+    width = rows.shape[1] if isinstance(rows, np.ndarray) else len(rows[0])
+    facts = np.zeros((HISTORY + length, width), dtype=np.float32)
     if end > start:
         facts[HISTORY - (begin - start):] = rows[start:end]
     beats = [cursor, *(p.beat for p in points[begin:end])]
@@ -298,7 +366,10 @@ def group_item(rows, begin, end, clock, cursor, points, item, codec):
 
 
 class LevareV2Dataset(LevareDataset):
-    def __init__(self, *args, **kwargs):
+    parallel_sweeps = False
+
+    def __init__(self, *args, parallel_sweeps=False, **kwargs):
+        self.parallel_sweeps = parallel_sweeps
         super().__init__(*args, **kwargs)
         # Deterministically sample both short and dense charts before workers
         # start. This also warms the very same file and memory caches.
@@ -311,9 +382,10 @@ class LevareV2Dataset(LevareDataset):
         for i in selected:
             self._facts(ordered[i])
         seconds = time.perf_counter() - started
-        row_bytes = (len(BINARY)+7)//8 + 2 * len(SCALAR)
+        binary, scalar = _columns(self.parallel_sweeps)
+        row_bytes = (len(binary)+7)//8 + 2 * len(scalar)
         self.audit['configuration_groups'] = dict(
-            schema=SCHEMA, charts=len(ordered), sampled=len(selected), built=self._group_builds,
+            schema=self.group_schema, charts=len(ordered), sampled=len(selected), built=self._group_builds,
             seconds=round(seconds, 4), cache_hits=len(selected) - self._group_builds,
             estimated_seconds=round(seconds * len(ordered) / max(1, len(selected)), 2),
             estimated_bytes=sum(512 + len(song.points)*row_bytes for song in ordered),
@@ -346,6 +418,10 @@ class LevareV2Dataset(LevareDataset):
                 pieces.append(rows[at.clip(min=0)] * visible[..., None])
         return torch.from_numpy(np.concatenate(pieces)).float() if pieces else None
 
+    @property
+    def group_schema(self):
+        return PARALLEL_SCHEMA if self.parallel_sweeps else SCHEMA
+
     def _prefix(self, clock, points):
         # Mutable builder belongs to this dataset, not the shared audio cache.
         # Existing samplers only keep immutable snapshots of their own prefix.
@@ -363,7 +439,7 @@ class LevareV2Dataset(LevareDataset):
         del self._prefix_states[keep + 1:]
         del self._prefix_rows[keep:]
         for point in points[keep:]:
-            state, row = observe(self._prefix_states[-1], point, clock)
+            state, row = observe(self._prefix_states[-1], point, clock, parallel_sweeps=self.parallel_sweeps)
             self._prefix_keys.append((point.beat, point.note_text))
             self._prefix_states.append(state)
             self._prefix_rows.append(row)
@@ -373,27 +449,29 @@ class LevareV2Dataset(LevareDataset):
         # Preference candidates are temporary objects. They may share the
         # recording, but never share a chart identity or Python object id.
         if not song.chart_sha256:
-            return observations(song.points, song.clock)
+            return observations(song.points, song.clock, parallel_sweeps=self.parallel_sweeps)
         if not hasattr(self, '_group_tables'):
             self._group_tables = OrderedDict()
         key = (song.chart_sha256, song.difficulty, REFERENCE_COMMIT,
                tuple(song.clock.beats), tuple(song.clock.bpms), float(song.clock.seconds[0]))
         if key not in self._group_tables:
             n = len(song.points)
+            binary_columns, scalar_columns = _columns(self.parallel_sweeps)
 
             def valid(arrays):
                 binary, scalar = arrays.get('binary'), arrays.get('scalar')
                 return (binary is not None and scalar is not None and binary.dtype == np.uint8
-                        and binary.shape == (n, (len(BINARY)+7)//8)
-                        and scalar.shape == (n, len(SCALAR)) and scalar.dtype == np.float16
+                        and binary.shape == (n, (len(binary_columns)+7)//8)
+                        and scalar.shape == (n, len(scalar_columns)) and scalar.dtype == np.float16
                         and np.isfinite(scalar).all())
 
             def build():
                 self._group_builds += 1
-                return _pack(observations(song.points, song.clock))
+                rows = observations(song.points, song.clock, parallel_sweeps=self.parallel_sweeps)
+                return _pack(rows, parallel_sweeps=self.parallel_sweeps)
 
-            data = read_or_build(self.cache_dir, SCHEMA, key, build, valid, single_writer=True)
-            self._group_tables[key] = _unpack(data)
+            data = read_or_build(self.cache_dir, self.group_schema, key, build, valid, single_writer=True)
+            self._group_tables[key] = _unpack(data, parallel_sweeps=self.parallel_sweeps)
             if len(self._group_tables) > 64:
                 self._group_tables.popitem(last=False)
         self._group_tables.move_to_end(key)
@@ -411,10 +489,12 @@ class LevareV2Dataset(LevareDataset):
             begin = len(committed)
             full = [*committed, *target]
             if target:
-                rows = observations(full, song.clock)
+                rows = observations(full, song.clock, parallel_sweeps=self.parallel_sweeps)
             else:
                 state, rows = self._prefix(song.clock, committed)
                 item['_group_snapshot'] = state
+                if not rows:
+                    rows = np.empty((0, PARALLEL_WIDTH if self.parallel_sweeps else WIDTH), dtype=np.float16)
         group_item(rows, begin, begin + len(target), song.clock, cursor, full, item, self.codec)
         # Never condition the v2 automatic proposal on a future chart curve.
         item['curve_teacher_allowed'] = False
@@ -448,7 +528,7 @@ class StreamingGroups:
             if target[i] != self.codec.event_end_id:
                 continue
             event, = self.codec.decode_points(target[self.ends[-1]:i+1])
-            state, row = observe(self.snapshots[-1], event, self.clock)
+            state, row = observe(self.snapshots[-1], event, self.clock, parallel_sweeps=self.module.parallel_sweeps)
             self.ends.append(i + 1)
             self.tokens = tuple(target[:i+1])
             self.snapshots.append(state)
@@ -481,8 +561,9 @@ def report_groups(points, clock, model, plan, options):
                   changes=0, mean_confidence=0.)
     if not enabled or not points:
         return result
-    facts = np.zeros((HISTORY + len(points), WIDTH), dtype=np.float32)
-    facts[HISTORY:] = observations(points, clock)
+    observed = observations(points, clock, parallel_sweeps=model.levare_group.parallel_sweeps)
+    facts = np.zeros((HISTORY + len(points), observed.shape[1]), dtype=np.float32)
+    facts[HISTORY:] = observed
     stamps = [[float(b), math.log1p(clock.bpm(b) / 120)] for b in [0, *(p.beat for p in points)]]
     device = plan['vectors'].device
     query = dict(options, levare_group_facts=torch.from_numpy(facts)[None].to(device),

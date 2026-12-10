@@ -78,7 +78,7 @@ class Levare(ComposerV2):
         if config.family == LEVARE_V2_FAMILY:
             from .groups import ConfigurationGroups, KINDS, PATHS
             from maichart.composer_v2.motion_writing import SHAPES
-            self.levare_group = ConfigurationGroups(width)
+            self.levare_group = ConfigurationGroups(width, parallel_sweeps=config.levare_parallel_sweeps)
             components = {f'P:{i+1}': i for i in range(8)}
             components.update({f'N:{kind}': 8+i for i, kind in enumerate(KINDS)})
             components.update({f'S:{token}': 8+len(KINDS)+PATHS.index(shape)

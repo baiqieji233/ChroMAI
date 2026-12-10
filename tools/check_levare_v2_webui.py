@@ -45,7 +45,9 @@ def check(root):
     model = build_model(config, codec)
     assert parameters == trainable == sum(p.numel() for p in model.parameters())
     assert config.family == "levare_v2" and config.intensity_policy == "rate_curve_enhanced_v1"
+    assert config.levare_parallel_sweeps
     old = dict(config.to_dict(), family="levare_v1", intensity_policy="rate_curve_v1")
+    old.pop("levare_parallel_sweeps")
     inspection = dict(valid=True, model_family="levare_v1", can_init=True, can_resume=True,
                       model_config=old, vocab_size=codec.vocab_size)
     with patch.object(api, "inspection", side_effect=lambda _: dict(inspection)):

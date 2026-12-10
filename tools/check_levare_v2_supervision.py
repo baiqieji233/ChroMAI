@@ -37,6 +37,56 @@ def check_chords():
     assert rows(['1', '2', '3'])[-1, INDEX['ring_continuation']]
 
 
+def check_parallel_sweeps():
+    from maichart.levare.group_data import PARALLEL_INDEX as fields, PARALLEL_RELATIONS, WIDTH
+    from maichart.levare.groups import expand_group_weights
+    from types import SimpleNamespace
+
+    def read(notes, spacing=Fraction(1, 8), *, extended=True):
+        points = [EventPoint(i * spacing, text) for i, text in enumerate(notes.split())]
+        return observations(points, CLOCK, parallel_sweeps=extended)
+
+    same = '2/4 3/5 4/6'
+    examples = {
+        same: 'paired_sweep',
+        '4/2 5/3 6/4': 'paired_sweep',
+        '24 35 46': 'paired_sweep',
+        '7/1 8/2 1/3': 'paired_sweep',
+        '1/6 2/5 3/4': 'counter_sweep',
+        '2/4 3/5 2/4': 'paired_turn',
+        '2/6 3/6 4/6': 'anchored_sweep',
+        '2/4 2/4 2/4': None,
+        '1/5 3/7 4/8': None,   # The first link has two equally short matchings.
+        '2/4 3/5 4/6h[8:1]': None,
+        '2/4 3/5 4/6/8': None,
+        '2/4 3 4/6': None,
+    }
+    for note, relation in examples.items():
+        rows = read(note)
+        assert not rows[:2, [fields[k] for k in PARALLEL_RELATIONS]].any()
+        assert [k for k in PARALLEL_RELATIONS if rows[-1, fields[k]]] == ([relation] if relation else [])
+        original = read(note, extended=False)
+        np.testing.assert_array_equal(original, np.column_stack((rows[:, :WIDTH-1], rows[:, -1])))
+        packed = group_data._pack(rows, parallel_sweeps=True)
+        np.testing.assert_array_equal(rows, group_data._unpack(packed, parallel_sweeps=True))
+    assert not read(same, Fraction(1))[-1, fields['paired_sweep']]
+    np.testing.assert_array_equal(read(same), read('4/2 5/3 6/4'))
+    np.testing.assert_array_equal(read(same)[:2], read('2/4 3/5 2/4')[:2])
+    # Old weights produce the same initial hidden state and reference for the
+    # same chart when extra columns are introduced with zero influence.
+    old, new = ConfigurationGroups(32), ConfigurationGroups(32, parallel_sweeps=True)
+    state = {f'levare_group.{k}': v for k, v in old.state_dict().items()}
+    new.load_state_dict({k.removeprefix('levare_group.'): v for k, v in
+                         expand_group_weights(state, SimpleNamespace(levare_group=new)).items()})
+    raw = torch.from_numpy(read(same, extended=False)).float()[None]
+    observed = torch.from_numpy(read(same)).float()[None]
+    torch.testing.assert_close(old.encoder(raw), new.encoder(observed))
+    weight = torch.ones(1, 3)
+    torch.testing.assert_close(old._demonstration(raw, weight), new._demonstration(observed, weight))
+    loss = new.recognize(new.encoder(observed))[0, -1, new.shapes.index('paired_sweep')]
+    loss.backward()
+    assert new.recognize.weight.grad[new.shapes.index('paired_sweep')].abs().sum() > 0
+
 def check_slide_heads():
     def during_trace(text):
         events = [EventPoint(Fraction(0), '1-5[4:1]'), EventPoint(Fraction(3, 2), text)]
@@ -147,6 +197,7 @@ if __name__ == '__main__':
     torch.set_num_threads(1)
     torch.manual_seed(19)
     check_chords()
+    check_parallel_sweeps()
     check_slide_heads()
     check_selection_gradients()
     check_edit_targets()
