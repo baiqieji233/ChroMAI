@@ -503,7 +503,10 @@ class LevareV2Dataset(LevareDataset):
     parallel_sweeps = False
     author_context = False
 
-    def __init__(self, *args, parallel_sweeps=False, author_context=False, **kwargs):
+    def __init__(self, *args, parallel_sweeps=False, author_context=False, preparation=False, **kwargs):
+        if preparation and not author_context:
+            raise ValueError('局部压力与铺垫学习需要 Levare v2 成稿记忆')
+        self.preparation = preparation
         if author_context and not parallel_sweeps:
             raise ValueError('分段成稿记忆需要并行扫键记录')
         self.author_context = author_context
@@ -514,7 +517,10 @@ class LevareV2Dataset(LevareDataset):
         unique = {(song.chart_sha256 or str(song.source_path), song.difficulty): song
                   for song in self.songs}
         ordered = sorted(unique.values(), key=lambda song: len(song.points))
-        selected = np.linspace(0, len(ordered)-1, min(len(ordered), 32), dtype=int)
+        # Read-only evaluation attaches audio AFTER constructing the dataset.
+        # Do not inspect missing audio or publish caches on that route.
+        count = min(len(ordered), 32) if kwargs.get('prepare', True) else 0
+        selected = np.linspace(0, len(ordered)-1, count, dtype=int)
         self._group_builds = 0
         self._size_sample = []
         started = time.perf_counter()
@@ -573,6 +579,25 @@ class LevareV2Dataset(LevareDataset):
             return AUTHOR_SCHEMA
         return PARALLEL_SCHEMA if self.parallel_sweeps else SCHEMA
 
+    def _preparation_examples(self, song, facts, starts, times, queries):
+        from .pressure import RESPONSE, TARGET_WIDTH, VERSION, targets
+        identity = (self.evidence_version, self.group_schema, REFERENCE_COMMIT, song.chart_sha256,
+                    song.difficulty, song.audio.identity, tuple(song.clock.beats), tuple(song.clock.bpms),
+                    float(song.clock.seconds[0]), song.quality, song.learning_role)
+        if not song.chart_sha256 or not song.audio.identity.get('audio_sha256'):
+            identity = None
+
+        def build():
+            table, replies = targets(song, facts, starts, times, queries, _quality_curve)
+            return dict(pressure=table, responses=replies)
+
+        def valid(arrays):
+            return all(arrays[name].shape == shape and arrays[name].dtype == np.float32
+                       and np.isfinite(arrays[name]).all() and (arrays[name][:, -1] >= 0).all()
+                       for name, shape in [('pressure', (len(queries), TARGET_WIDTH)),
+                                           ('responses', (len(times), len(RESPONSE) + 1))])
+        return read_or_build(self.cache_dir, VERSION, identity, build, valid, compress=True)
+
     def __getitem__(self, index):
         item = super().__getitem__(index)
         if self.author_context and 'levare_group_weight' in item:
@@ -585,11 +610,29 @@ class LevareV2Dataset(LevareDataset):
             if slot not in self._start_targets:
                 song = self.songs[slot]
                 times = song.clock.at_floats([float(p.beat) for p in song.points])
-                self._start_targets[slot] = movement_starts(self._facts(song), _quality_curve(song, times) > 0)
+                facts = self._facts(song)
+                starts = movement_starts(facts, _quality_curve(song, times) > 0)
+                extra = (self._preparation_examples(song, facts, starts, times, item['levare_prep_seconds'].numpy())
+                         if self.preparation else None)
+                self._start_targets[slot] = (starts, extra)
                 if len(self._start_targets) > 64:
                     self._start_targets.popitem(last=False)
             self._start_targets.move_to_end(slot)
-            item['levare_starts'] = torch.from_numpy(self._start_targets[slot][begin:self.ranges[index]])
+            starts, extra = self._start_targets[slot]
+            item['levare_starts'] = torch.from_numpy(starts[begin:self.ranges[index]])
+            if extra is not None:
+                item['levare_prep_target'] = torch.from_numpy(extra['pressure'])
+                if self.score_only:
+                    # A chart has many slices, but only one complete pressure
+                    # curve. Identify it across workers without conflating two
+                    # distinct authored charts of the same recording.
+                    item['levare_pressure_chart'] = slot
+                else:
+                    response = torch.from_numpy(extra['responses'][begin:self.ranges[index]])
+                    # A generated prefix may no longer support the original lead-in.
+                    if getattr(self, 'generated_prefix_views', None) is not None:
+                        response = torch.zeros_like(response)
+                    item['levare_prep_response'] = response
             # A cached hand comparison may corroborate a movement. It never
             # becomes an input, and a link does not prove sweeping vs tapping.
             from maichart.legacy_hands import MISSING, NO_RIVAL
@@ -639,8 +682,7 @@ class LevareV2Dataset(LevareDataset):
         key = (song.chart_sha256, song.difficulty, REFERENCE_COMMIT,
                tuple(song.clock.beats), tuple(song.clock.bpms), float(song.clock.seconds[0]))
         if self.author_context:
-            from .data import EVIDENCE_VERSION
-            key += (EVIDENCE_VERSION, song.audio.identity['audio_sha256'], len(song.points))
+            key += (self.evidence_version, song.audio.identity['audio_sha256'], len(song.points))
         if key not in self._group_tables:
             n = len(song.points)
             binary_columns, scalar_columns = _columns(self.parallel_sweeps, self.author_context)
@@ -702,17 +744,27 @@ class LevareV2Dataset(LevareDataset):
 class StreamingGroups:
     """One preparation per event and a cheap re-rank at its actual timestamp."""
 
-    def __init__(self, snapshot, codec, clock, module, batch, plan):
+    def __init__(self, snapshot, codec, clock, module, batch, plan, runtime=None):
         self.codec, self.clock = codec, clock
         self.module, self.batch, self.plan = module, batch, plan
         self.snapshots = [snapshot]
         self.rows = [batch['levare_group_facts']]
-        stage = module(batch, plan)
-        self.writes = [stage['delta']]
-        self.preparations = [stage['prepared']]
+        self.accelerate = getattr(runtime, 'group_step', None) if module.author_context else None
+        delta, prepared = self._prepare(batch)
+        self.writes = [delta]
+        self.preparations = [prepared]
         self.landings = [None]
         self.ends = [0]
         self.tokens = ()
+
+    def _prepare(self, query):
+        if self.accelerate:
+            inputs = query['levare_group_facts'], query['levare_group_clock'], query['levare_author']
+            fast = self.accelerate(self.module, self.plan, query, inputs, arriving=False)
+            if fast is not None:
+                return fast[0], fast[1:]
+        stage = self.module(query, self.plan)
+        return stage['delta'], stage['prepared']
 
     def _arrive(self, target, i):
         begin = self.ends[-1]
@@ -724,7 +776,10 @@ class StreamingGroups:
         beat = integer + self.codec.phases[stamp[-1]]
         facts = self.rows[-1]
         inputs = facts.new_tensor([[_arrival_at(self.snapshots[-1], beat, self.clock)]])
-        delta = self.module.arrive_stream(self.preparations[-1], inputs, self.plan, self.batch, facts)
+        prepared = self.preparations[-1]
+        fast = (self.accelerate(self.module, self.plan, self.batch, (facts, inputs, *prepared), arriving=True)
+                if self.accelerate else None)
+        delta = fast[0] if fast is not None else self.module.arrive_stream(prepared, inputs, self.plan, self.batch, facts)
         self.landings[-1] = (stamp, delta)
 
     def read(self, target, prefix_length, start):
@@ -761,9 +816,9 @@ class StreamingGroups:
             query = dict(self.batch, levare_group_facts=facts, levare_group_clock=facts.new_tensor([[stamp]]))
             if state.journal is not None:
                 query['levare_author'] = values[PARALLEL_WIDTH:].view(1, 1, -1)
-            stage = self.module(query, self.plan)
-            self.preparations.append(stage['prepared'])
-            self.writes.append(stage['delta'])
+            delta, prepared = self._prepare(query)
+            self.preparations.append(prepared)
+            self.writes.append(delta)
             self.landings.append(None)
         at = prefix_length - 1
         last = self.landings[-1]

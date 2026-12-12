@@ -26,6 +26,7 @@ class _StepGraph:
         # Scratch prefix keys may be normalized. Branch-owned storage and the
         # appended key returned to eager fallback must always remain raw.
         self.unit = all(layer.self_attention.normalization == 'qk_rms_v1' for layer in layers)
+        self.reuse_audio = self.unit and slots == 1 and getattr(layers[0], 'implicit_causal', False)
         self.raw_tail = x.new_empty((len(layers), 1, attn.heads, slots, attn.dim)) if self.unit else None
         self.audio = {'local': self.x.transpose(0, 1)}
         self.groups = 0
@@ -36,7 +37,8 @@ class _StepGraph:
             self.groups = index, index[:, None], torch.ones((slots, 1), dtype=torch.bool, device=x.device)
         self.memories = []
         for i, (layer, live) in enumerate(zip(layers, state['layers'])):
-            memory = dict(self_kv_storage=tuple(self.history[i].unbind(0)))
+            memory = dict(self_kv_storage=tuple(self.history[i].unbind(0)),
+                          audio_keys_normalized=self.reuse_audio)
             if self.unit:
                 memory['raw_tail'] = self.raw_tail[i]
             local = layer.local_memory(audio, live)
@@ -65,6 +67,7 @@ class _StepGraph:
             self.output = self._forward()
 
     def _inputs(self, x, condition, beats, audio, state, tile):
+        from .model import _rms_unit
         self.x[:, :x.size(1)].copy_(x)
         self.condition.copy_(condition)
         self.beats[:, :x.size(1)].copy_(beats)
@@ -79,8 +82,11 @@ class _StepGraph:
                 else:
                     torch.index_select(src, 0, indices, out=dst)
             for layer, fixed, live in zip(self.layers, self.memories, state['layers']):
-                for dst, src in zip(fixed['local_kv'], layer.local_memory(audio, live)):
-                    read_tile(dst, src)
+                for i, (dst, src) in enumerate(zip(fixed['local_kv'], layer.local_memory(audio, live))):
+                    if self.reuse_audio and i == 0:
+                        dst.copy_(_rms_unit(src[tile:tile+1]))
+                    else:
+                        read_tile(dst, src)
             for key in ('local_mask', 'local_beats'):
                 read_tile(self.audio[key], audio[key])
             self.local_source, self.tile = audio['local'], tile
@@ -89,8 +95,8 @@ class _StepGraph:
                 or self.song_mask is not audio['song_mask']):
             for layer, fixed, live in zip(self.layers, self.memories, state['layers']):
                 if layer.song_attention is not None:
-                    for dst, src in zip(fixed['song_kv'], layer.song_memory(audio, live)):
-                        dst.copy_(src)
+                    for i, (dst, src) in enumerate(zip(fixed['song_kv'], layer.song_memory(audio, live))):
+                        dst.copy_(_rms_unit(src) if self.reuse_audio and i == 0 else src)
             for key in ('song_mask', 'song_beats'):
                 if key in self.audio:
                     self.audio[key].copy_(audio[key])
@@ -99,11 +105,21 @@ class _StepGraph:
 
     def _forward(self):
         x = self.x
+        geometry = None
+        if self.reuse_audio:
+            # Each layer learns its own penalty, but the clock differences
+            # are identical. The graph refreshes them for each real beat.
+            local = self.layers[0].local_attention.beat_features(self.beats, self.audio['local_beats'])
+            song = None
+            if len(self.layers) > 1 and hasattr(self.layers[1].song_attention, 'relative_beat'):
+                song = self.layers[1].song_attention.beat_features(self.beats, self.audio['song_beats'])
+            geometry = self.audio['local_mask'], local, song
         for layer, fixed in zip(self.layers, self.memories):
             # The last slots hold this suffix. Prefix holes and unused suffix
             # slots stay masked. No padding is ever appended to live history.
             state = dict(fixed, self_kv=tuple(v[..., :-self.slots, :] for v in fixed['self_kv_storage']))
-            x = layer(x, self.condition, self.mask, self.beats, self.audio, state=state, groups=self.groups)
+            x = layer(x, self.condition, self.mask, self.beats, self.audio, state=state, groups=self.groups,
+                      beat_geometry=geometry)
         if self.unit:
             self.history[:, 0, ..., -self.slots:, :].copy_(self.raw_tail)
         return x
@@ -234,6 +250,48 @@ class _IntentionGraph:
         return self.output
 
 
+class _GroupGraph:
+    """Reissue one pure event calculation on the same immutable audio plan.
+
+    Every return is copied out: two competing drafts can interleave, retain
+    these tensors for replay, and roll back independently.
+    """
+
+    def __init__(self, module, plan, options, values, arriving):
+        self.plan, self.module, self.options = plan, module, options
+        self.inputs = tuple(v.clone() for v in values)
+        device = values[0].device
+
+        def evaluate():
+            if arriving:
+                facts, landing, *prepared = self.inputs
+                return (module.arrive_stream(prepared, landing, plan, options, facts),)
+            facts, clocks, authored = self.inputs
+            stage = module(dict(options, levare_group_facts=facts, levare_group_clock=clocks,
+                                levare_author=authored), plan)
+            return (stage['delta'], *stage['prepared'])
+
+        current = torch.cuda.current_stream(device)
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            reference = evaluate()
+            evaluate()
+        current.wait_stream(stream)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, stream=stream):
+            self.output = evaluate()
+        self.graph.replay()
+        if not all(torch.equal(x, y) for x, y in zip(reference, self.output, strict=True)):
+            raise ValueError('Levare group replay differs from eager inference')
+
+    def run(self, values):
+        for dest, src in zip(self.inputs, values, strict=True):
+            dest.copy_(src)
+        self.graph.replay()
+        return tuple(t.clone() for t in self.output)
+
+
 class CudaDecoderRuntime:
     def __init__(self, layers):
         self.layers = layers
@@ -247,8 +305,33 @@ class CudaDecoderRuntime:
         self.failed = False
         self.histories = {}
         self.intention_graph = None
+        self.group_graphs = {}
         self.report = dict(requested='auto', selected='torch', precision='fp32',
                            scope='single_token_decoder_layers', captures=0, replayed_steps=0)
+
+    def group_step(self, module, plan, batch, values, *, arriving):
+        facts = values[0]
+        if (self.failed or self.group_graphs is None or module.training or torch.is_grad_enabled()
+                or not module.author_context or 'levare_group_override' in batch
+                or not facts.is_cuda or facts.dtype != torch.float32 or facts.size(0) != 1
+                or threading.get_ident() != self.owner_thread or torch.is_autocast_enabled('cuda')
+                or self.stream != torch.cuda.current_stream(facts.device)):
+            return None
+        options = {k: batch.get(k) for k in ('intent_seed', 'intent_temperature', 'intent_top_p')}
+        graph = self.group_graphs.get(arriving)
+        try:
+            if (graph is None or graph.module is not module or graph.plan is not plan
+                    or graph.options != options):
+                with torch.cuda.device(facts.device):
+                    graph = _GroupGraph(module, plan, options, values, arriving)
+                self.group_graphs[arriving] = graph
+            result = graph.run(values)
+            self.report['group_reads'] = self.report.get('group_reads', 0) + 1
+            return result
+        except (RuntimeError, ValueError) as exc:
+            self.group_graphs = None
+            self.report['group_fallback'] = str(exc)
+            return None
 
     def intentions(self, model, x, beats, facts, plan, strength):
         if (self.failed or self.intention_graph is False or threading.get_ident() != self.owner_thread

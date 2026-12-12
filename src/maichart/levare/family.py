@@ -14,6 +14,12 @@ PHRASE_SELECTOR = 'levare_phrase_selector'
 PHRASE_SCOPES = (PHRASE_WRITER, PHRASE_SELECTOR)
 
 
+def group_options(config):
+    """Both preview and sampling construct datasets without calling __init__."""
+    return {name: True for name in ('parallel_sweeps', 'author_context', 'preparation')
+            if getattr(config, 'levare_' + name, False)}
+
+
 def dataset_type(family):
     if family == LEVARE_V2_FAMILY:
         from .group_data import LevareV2Dataset

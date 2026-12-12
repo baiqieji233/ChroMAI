@@ -170,6 +170,7 @@ class CurveEdit:
         self.times = np.union1d(self.native_times, self.requested_times)
         self.context = None
         self.section_events = None
+        self.section_rates = None
         self.profile = None
 
     @staticmethod
@@ -208,7 +209,8 @@ class CurveEdit:
         if self.direct > 0:
             effective = effective * (1. - self.direct) + self.requested_at(self.times) * self.direct
         native_rows = np.searchsorted(self.times, self.native_times)
-        self.section_events = torch.from_numpy(effective[native_rows, 0]).to(rates).unsqueeze(0)
+        self.section_rates = torch.from_numpy(effective[native_rows]).to(rates).unsqueeze(0)
+        self.section_events = self.section_rates[..., 0]
         self.profile = dict(schema=SCHEMA, policy=self.policy, duration_sec=self.duration,
                             audio_sha256=self.audio_sha256, units='onsets_and_note_heads_per_second',
                             points=[dict(time_sec=float(t), event_rate=float(e), object_rate=float(e + x))
@@ -397,7 +399,7 @@ def predict(args):
     from .data import ComposerV2Song,_beats_at_seconds
     from .conditions import resolve_generation_condition
     from .stream_data import collate_stream
-    from maichart.levare.family import dataset_type
+    from maichart.levare.family import dataset_type, group_options
     from maichart.tempo_clock import TempoClock
     from fractions import Fraction
     if args.device not in ('auto','cuda','cpu'):raise ValueError('Invalid curve prediction device')
@@ -425,6 +427,7 @@ def predict(args):
     # Reuse precisely the normal generator's audio encoding and condition path.
     dataset = dataset_type(family)
     data = dataset.__new__(dataset)
+    vars(data).update(group_options(config))
     data.cache_dir=args.cache_dir
     data.future_configuration_policy=getattr(model.config,'future_configuration_policy','off')
     data.codec=model.codec;data.max_tokens=config.max_tokens;data.history_beats=config.history_beats

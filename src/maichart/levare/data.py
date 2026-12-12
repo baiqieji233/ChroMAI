@@ -147,7 +147,7 @@ def _repeat_evidence(seconds, spectrogram):
     return match, score.astype(np.float32)
 
 
-def audio_evidence(song, cache_dir=None):
+def audio_evidence(song, cache_dir=None, *, preparation=False):
     """Use only frozen acoustic banks and clock; no authored chart access."""
     audio = song.audio
     timestamps = np.asarray(audio.mel_times_sec, dtype=np.float64)
@@ -156,19 +156,24 @@ def audio_evidence(song, cache_dir=None):
         timestamps = np.zeros(1, dtype=np.float64)
         mel = np.zeros((1, 98), dtype=np.float32)
     from .cache import read_or_build
+    from . import landmarks as coverage
     def landmarks():
-        selection = _candidate_frames(timestamps, mel)
+        result = (coverage.locate(timestamps, mel, MAX_CANDIDATES) if preparation
+                  else dict(indices=_candidate_frames(timestamps, mel)))
+        selection = result['indices']
         matches, scores = _repeat_evidence(timestamps[selection], mel[selection])
-        return dict(indices=selection, matches=matches, scores=scores)
+        return dict(result, matches=matches, scores=scores)
     def valid(data):
         idx = data['indices']
         match = data['matches']
         return (idx.ndim == 1 and 0 < len(idx) <= MAX_CANDIDATES and match.shape == idx.shape
                 and data['scores'].shape == idx.shape and idx.dtype.kind in 'iu' and match.dtype.kind in 'iu'
                 and idx[0] >= 0 and idx[-1] < len(mel) and np.all(np.diff(idx) > 0)
-                and match.min() >= 0 and match.max() < len(idx) and np.isfinite(data['scores']).all())
+                and match.min() >= 0 and match.max() < len(idx) and np.isfinite(data['scores']).all()
+                and (not preparation or coverage.valid_details(data)))
     identity = audio.identity if audio.identity.get('audio_sha256') else None
-    data = read_or_build(cache_dir, EVIDENCE_VERSION, identity, landmarks, valid)
+    version = coverage.VERSION if preparation else EVIDENCE_VERSION
+    data = read_or_build(cache_dir, version, identity, landmarks, valid, compress=preparation)
     selection, matches, similarity = (data[key] for key in ('indices', 'matches', 'scores'))
     seconds = timestamps[selection]
     frame_mel = mel[selection]
@@ -184,7 +189,8 @@ def audio_evidence(song, cache_dir=None):
         differences,
     ))
     return {
-        'levare_music_section': torch.from_numpy(acoustic_sections(frame_mel)),
+        **(coverage.inputs(data, timestamps, song.clock) if preparation else {}),
+        'levare_music_section': torch.from_numpy(data['sections'] if preparation else acoustic_sections(frame_mel)),
         'levare_music': torch.from_numpy(np.column_stack((frame_mel, auxiliary)).astype(np.float32)),
         'levare_music_semantic': torch.from_numpy(np.asarray(semantic, dtype=np.float32)),
         'levare_music_semantic_mask': torch.from_numpy(np.asarray(semantic_valid, dtype=bool)),
@@ -441,6 +447,12 @@ def teacher_plan(song, evidence, *, landmark_actions=False, group_rows=None):
 class LevareDataset(StreamDataset):
     """Keep Composer v2 literal events and cache formats with Levare evidence."""
     levare_stream = True
+    preparation = False
+
+    @property
+    def evidence_version(self):
+        from .landmarks import VERSION
+        return VERSION if self.preparation else EVIDENCE_VERSION
 
     def trial_bounds(self, song, after, end):
         """Bound competing drafts by upcoming musical evidence on this recording."""
@@ -490,7 +502,7 @@ class LevareDataset(StreamDataset):
                                                   reference='committed_acoustic_match',
                                                   envelope='v2_onset_envelope_native_audio_positions',
                                                   augmentation=False)
-        self.audit['levare'] = dict(evidence_version=EVIDENCE_VERSION,
+        self.audit['levare'] = dict(evidence_version=self.evidence_version,
                                     supervision_version=SUPERVISION_VERSION,
                                     targets='whole_events_by_token_budget',
                                     audio_time='recording_seconds')
@@ -521,8 +533,14 @@ class LevareDataset(StreamDataset):
         if not hasattr(self, '_evidence_cache'):
             self._evidence_cache = OrderedDict()
         key = song.stream_cache_key or (str(song.audio_path), id(song.audio))
+        if self.preparation and not song.stream_cache_key:
+            # Preflight and held-out data can share a recording across
+            # difficulties before the stream cache key has been installed.
+            # The audio-only index can be reused, the mapped beats cannot.
+            key += (tuple(song.clock.beats), tuple(song.clock.bpms), float(song.clock.seconds[0]))
         if key not in self._evidence_cache:
-            self._evidence_cache[key] = audio_evidence(song, getattr(self, 'cache_dir', None))
+            self._evidence_cache[key] = audio_evidence(song, getattr(self, 'cache_dir', None),
+                                                        preparation=self.preparation)
         self._evidence_cache.move_to_end(key)
         if len(self._evidence_cache) > 16:
             self._evidence_cache.popitem(last=False)
@@ -645,7 +663,7 @@ class LevareDataset(StreamDataset):
         if song_index not in self._free_phrase_cache:
             song = self.songs[song_index]
             evidence = self.stream_music(song) if evidence is None else evidence
-            identity = (EVIDENCE_VERSION, song.chart_sha256, song.difficulty, song.audio.identity,
+            identity = (self.evidence_version, song.chart_sha256, song.difficulty, song.audio.identity,
                         song.quality, song.learning_role) if song.chart_sha256 else None
 
             def valid(data):
@@ -724,7 +742,7 @@ class LevareDataset(StreamDataset):
         if song_index not in self._teacher_cache:
             from .cache import read_or_build
             song = self.songs[song_index]
-            identity = (EVIDENCE_VERSION, song.chart_sha256, song.difficulty, song.audio.identity,
+            identity = (self.evidence_version, song.chart_sha256, song.difficulty, song.audio.identity,
                         song.quality, song.learning_role) if song.chart_sha256 else None
             authored = getattr(self, 'author_context', False)
             if authored and identity is not None:
@@ -784,6 +802,8 @@ class LevareDataset(StreamDataset):
 
 
 def collate_evidence(items, output):
+    if 'levare_pressure_chart' in items[0]:
+        output['levare_pressure_chart'] = tuple(it['levare_pressure_chart'] for it in items)
     if 'levare_phrase_foil' in items[0]:
         output['levare_phrase_foil'] = items[0]['levare_phrase_foil']
     if 'levare_draft_token_ids' in items[0]:

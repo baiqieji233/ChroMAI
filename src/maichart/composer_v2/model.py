@@ -49,7 +49,10 @@ class ComposerV2Config:
     levare_parallel_sweeps: bool = False
     levare_author_context: bool = False
     levare_local_norm: bool = False
+    levare_preparation: bool = False
     def __post_init__(self):
+        if type(self.levare_preparation) is not bool or self.levare_preparation and not self.levare_author_context:
+            raise ValueError('局部压力与铺垫学习需要新版 Levare v2 的成稿记忆')
         if type(self.levare_local_norm) is not bool or self.levare_local_norm and not self.levare_author_context:
             raise ValueError('局部音乐输出归一化需要新版 Levare v2')
         if (type(self.levare_author_context) is not bool or
@@ -129,6 +132,8 @@ class ComposerV2Config:
             value.pop('levare_author_context')
         if not self.levare_local_norm:
             value.pop('levare_local_norm')
+        if not self.levare_preparation:
+            value.pop('levare_preparation')
         return value
     @classmethod
     def from_dict(cls,value):return cls(**{'condition_policy':'level_only_v1','sequence_policy':'window_v1','audio_layers':2,
@@ -390,10 +395,16 @@ class DecoderBlock(nn.Module):
                 projected_query=q,key_normalized=unit_keys or cached_units is not None)
         else:
             # With right padding, active causal queries cannot see the padded suffix.
-            mask = None if self.training and self.flash_self_attention and right_padded else token_mask
+            # Implicit causality also works on CUDA builds with efficient
+            # SDPA but no FlashAttention. Preserve masks with interior holes.
+            implicit = self.flash_self_attention or (
+                getattr(self, 'implicit_causal', False) and x.is_cuda
+                and not torch.are_deterministic_algorithms_enabled())
+            mask = None if self.training and implicit and right_padded else token_mask
             attended=self.self_attention(value,value,key_mask=mask,causal=True,recompute_normalization=recompute_attention)
         x=x+self.drop(attended)
         local_kv=self.local_memory(audio,state)
+        audio_normalized = state is not None and state.get('audio_keys_normalized', False)
         query=self.norms[1](x+condition[:,None])
         if step_clock is not None:
             attended=self.local_attention.read_audio_step(query,local_kv,audio['local_mask'],beats,
@@ -407,6 +418,7 @@ class DecoderBlock(nn.Module):
             tile=slice(groups,groups+1)
             attended=self.local_attention(query,kv=tuple(v[tile] for v in local_kv),
                 key_mask=audio['local_mask'][tile],query_beats=beats,key_beats=audio['local_beats'][tile],
+                key_normalized=audio_normalized, beat_features=beat_geometry[1] if beat_geometry is not None else None,
                 recompute_normalization=recompute_attention)
         else:
             tiles,indices,valid=groups
@@ -432,7 +444,7 @@ class DecoderBlock(nn.Module):
             else:
                 song_read=self.song_attention(query,kv=song_kv,key_mask=audio['song_mask'],query_beats=beats,
                     key_beats=audio.get('song_beats'), beat_features=beat_geometry[2] if beat_geometry is not None else None,
-                    recompute_normalization=recompute_attention)
+                    key_normalized=audio_normalized, recompute_normalization=recompute_attention)
             x=x+self.drop(song_read)
         return x+self.drop(self.ff(self.norms[3](x)))
 

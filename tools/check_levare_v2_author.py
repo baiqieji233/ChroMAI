@@ -216,7 +216,7 @@ def check_tail_repair():
     assert accepted == ['4>1[4:1]'], accepted
 
 
-def check_model(root):
+def check_model(root, preparation=False):
     manifest = fixture(root)
     (root/'train.txt').write_text('&first=0\n&lv_5=12\n&inote_5=(120){16}'
         '1h[4:1],2,3,4,2/4,3/5,4/6,3/5,2/4,3-7[8:1],8,5,6,7,8,1,'
@@ -224,11 +224,12 @@ def check_model(root):
     with contextlib.redirect_stdout(io.StringIO()):
         data = LevareV2Dataset(manifest, cache_dir=root/'cache', audio_backend='native',
             max_tokens=512, landmark_actions=True, training_window_events=8,
-            parallel_sweeps=True, author_context=True)
+            parallel_sweeps=True, author_context=True, preparation=preparation)
     config = ComposerV2Config(d_model=32, nhead=4, layers=2, dim_feedforward=64, audio_layers=1,
         song_layers=1, dropout=0., audio_backend='native', sequence_policy='continuous_events_v1',
         family='levare_v2', levare_action_grounding=True, levare_action_selection=True,
-        max_tokens=512, levare_parallel_sweeps=True, levare_author_context=True, levare_local_norm=True)
+        max_tokens=512, levare_parallel_sweeps=True, levare_author_context=True, levare_local_norm=True,
+        levare_preparation=preparation)
     codec, song = data.codec, data.songs[0]
     target = chart('1h[2:1]/3 3/1h[4:2] 1h[4:1]/3')
     material = data.build_stream(song, [], Fraction(0), training=True, target=target)
@@ -249,6 +250,11 @@ def check_model(root):
     model.train()
     outputs = model(batch)
     model.loss(outputs, batch)[0].backward()
+    if preparation:
+        assert outputs['levare_pressure_mass'] > 0
+        for name in ('predict.0.weight', 'translate.weight', 'reply.weight', 'write.weight'):
+            grad = group.preparation.get_parameter(name).grad
+            assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0, name
     for k in AUTHOR_WEIGHTS:
         grad = group.get_parameter(k).grad
         assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0, k
@@ -271,6 +277,10 @@ def check_model(root):
         for k in (*AUTHOR_WEIGHTS, 'write.weight'):
             group.get_parameter(k).normal_(0, .1)
         group.updates.fill_(64)
+        if preparation:
+            group.preparation.updates.fill_(1)
+            group.preparation.translate.weight.normal_(0, .15)
+            group.preparation.write.weight.normal_(0, .05)
         events, beats, valid, *_ = model._draft_events(batch)
         for i, (s,b) in enumerate(data.windows[:2]):
             pts = data.songs[s].points[b:data.ranges[i]]
@@ -284,6 +294,18 @@ def check_model(root):
         torch.testing.assert_close(read('1-5[8:1]/2-6[8:1]'), read('2-6[8:1]/1-5[8:1]'))
         torch.testing.assert_close(read('1-5[8:1]'), read('1-5[8:1]', 7))
         normal = model(batch)
+        if preparation:
+            altered = model(dict(batch, levare_prep_target=torch.zeros_like(batch['levare_prep_target']),
+                                   levare_prep_response=torch.zeros_like(batch['levare_prep_response'])))
+            torch.testing.assert_close(normal['logits'], altered['logits'], rtol=0, atol=0)
+            torch.testing.assert_close(normal['levare_group_choices'], altered['levare_group_choices'])
+            group.preparation.translate.weight.zero_()
+            group.preparation.write.weight.zero_()
+            muted = model(batch)
+            assert (normal['logits'] - muted['logits']).abs().max() > .00001
+            group.preparation.translate.weight.normal_(0, .15)
+            group.preparation.write.weight.normal_(0, .05)
+            normal = model(batch)
         # Removing all future labels must leave every test-time logit alone.
         unseen = model(dict(batch, levare_starts=torch.full_like(batch['levare_starts'], -1)))
         torch.testing.assert_close(normal['logits'], unseen['logits'], rtol=0., atol=0.)
@@ -309,6 +331,7 @@ def check_model(root):
         prefix = song.points[:1]
         target = song.points[1:14]
         stream = data.build_stream(song, prefix, prefix[-1].beat)
+        assert 'levare_prep_target' not in stream and 'levare_prep_response' not in stream
         inputs = dict(collate_stream([stream]), intent_seed=357)
         audio = model.encode_audio(inputs)
         plan = audio['levare_plan']
@@ -418,6 +441,7 @@ if __name__ == '__main__' and len(sys.argv) == 2:
     check_voluntary_changes()
     check_ending()
     check_model(Path(sys.argv[1]))
+    check_model(Path(sys.argv[1]), True)
     print('PASS: author history, pre/post-time causality, replay, scoring and draft clocks')
 elif __name__ == '__main__':
     # Release any memory-mapped audio handles before Windows removes the cache.

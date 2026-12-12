@@ -47,11 +47,14 @@ def check(root):
     assert config.family == "levare_v2" and config.intensity_policy == "rate_curve_enhanced_v1"
     assert config.levare_parallel_sweeps
     assert config.levare_author_context
+    assert config.levare_preparation
+    assert not api._estimate_model(dict(settings, levare_preparation='off'), "fresh")[0].levare_preparation
     assert config.levare_local_norm
     old = dict(config.to_dict(), family="levare_v1", intensity_policy="rate_curve_v1")
     old.pop("levare_parallel_sweeps")
     old.pop("levare_author_context")
     old.pop("levare_local_norm")
+    old.pop("levare_preparation")
     inspection = dict(valid=True, model_family="levare_v1", can_init=True, can_resume=True,
                       model_config=old, vocab_size=codec.vocab_size)
     with patch.object(api, "inspection", side_effect=lambda _: dict(inspection)):
@@ -63,12 +66,16 @@ def check(root):
             payload["validation_every_saves"] = cadence
             if mode == "finetune":
                 payload.update(init_checkpoint=str(parent), model_config=old, vocab_size=codec.vocab_size)
+                assert not api._estimate_model(payload, mode)[0].levare_preparation
+                payload["levare_preparation"] = "on"
                 assert api._estimate_model(payload, mode)[2] == parameters
                 assert not api._estimate_model(payload, mode)[0].levare_local_norm
             api.start_train(handler, payload, runtime=runtime)
             args, kwargs = runtime._run_subprocess_task.call_args
             cli = train.parser().parse_args(args[1][2:])
             assert cli.validation_every_saves == cadence
+            assert cli.levare_preparation == ('on' if mode == 'finetune' else 'auto')
+            assert args[0].result["effective_settings"]["levare_preparation"] == 'on'
             assert cli.family == "levare_v2" and cli.timing_recovery == "off"
             assert cli.slide_route_learning == "route_mix_v1" and cli.intensity_curve == config.intensity_policy
             assert cli.hand_plan_policy == config.hand_plan_policy == "contact_memory_v2"

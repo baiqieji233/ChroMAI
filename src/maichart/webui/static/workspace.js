@@ -336,7 +336,7 @@
       mode==='resume' ? '音乐与写法联动、局部写法及微调范围均继承 checkpoint。'
         : `音乐与写法联动：${nameOf('v2TrainMusicalRelationPolicy')}${value('v2TrainMusicalRelationPolicy')==='off'?'':` · 强化上限 ${value('v2TrainMusicalRelationFraction')}`}；局部写法学习：${nameOf('v2TrainFutureConfigurationPolicy')}${value('v2TrainFutureConfigurationPolicy')==='off'?'':` · 学习权重 ${value('v2TrainFutureConfigurationWeight')}`}`,
       ...(mode==='finetune' ? [`微调范围：${nameOf('v2TrainFinetuneScope')}`] : []),
-      ...(selectedFamily === 'levare_v2' ? ['编排构思 · 配置组联合学习']
+      ...(selectedFamily === 'levare_v2' ? ['编排构思 · 配置组联合学习', `局部压力与铺垫 · ${nameOf('v2TrainLevarePreparation')}`]
         : selectedFamily === 'levare_v1' ? ['编排构思 · 集成全曲构思']
         : value('v2TrainIntentPolicy')==='phrase_intent_v1' ? ['编排构思学习 · 启用（实验）'] : []),
       `曲线 · ${nameOf('v2TrainIntensityCurve')}。星轨 · ${nameOf('v2TrainSlideRouteLearning')}`,

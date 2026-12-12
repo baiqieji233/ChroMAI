@@ -26,7 +26,7 @@ from maichart.composer_v2.defaults import (
     FUTURE_CONFIGURATION_WEIGHT, GENERATION_DEFAULTS, MAX_BATCH_COUNT,
     MUSICAL_CONTEXT_CHOICES, MUSICAL_CONTEXT_PROBABILITY, MUSICAL_RELATION_CHOICES,
     MUSICAL_RELATION_FRACTION, TRAIN_DEFAULTS, resolve_auxiliary_policy,
-    resolve_finetune_scope, resolve_musical_context, resolve_levare_options,
+    resolve_finetune_scope, resolve_musical_context, resolve_levare_options, resolve_preparation,
 )
 
 def inspection(path):
@@ -271,6 +271,8 @@ def _estimate_model(payload, mode):
         if family == LEVARE_V2_FAMILY and mode != 'resume' and scope == 'all':
             config = replace(config, levare_parallel_sweeps=True, levare_author_context=True,
                              levare_local_norm=mode == 'fresh' or config.levare_local_norm)
+        config = replace(config, levare_preparation=resolve_preparation(
+            payload.get('levare_preparation', 'auto'), family, mode, saved, scope))
         if scope in PHRASE_SCOPES and saved is not None:
             config = replace(ComposerV2Config.from_dict(saved), levare_phrase_codes=True)
         backbone = intent_policy.fixed_backbone_options(payload, saved=saved, scope=scope, resume=mode == 'resume')
@@ -657,6 +659,12 @@ def start_train(handler,payload,*,runtime):
         resume=mode=='resume', phrase_only=scope in PHRASE_SCOPES)
     if route_requested != 'auto':
         _arg(args, '--slide-route-learning', route_requested)
+    prep_requested = payload.get('levare_preparation', 'auto')
+    prep = resolve_preparation(prep_requested, family, mode, fixed if parent else None, scope)
+    if family == LEVARE_V2_FAMILY:
+        settings['levare_preparation'] = 'on' if prep else 'off'
+        if prep_requested != 'auto':
+            _arg(args, '--levare-preparation', prep_requested)
     requested_recovery=_choice(payload,'timing_recovery','auto',timing_recovery.CHOICES)
     recovery_policy=timing_recovery.resolve(requested_recovery,sequence_policy=sequence_policy,
         saved=parent_contract.get('timing_recovery','off'),resume=mode=='resume')

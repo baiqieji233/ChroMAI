@@ -110,6 +110,7 @@ def check(root):
     assert inspected['training_contract']['slide_route_learning'] == 'route_mix_v1'
     assert inspected['training_contract']['levare']['group_policy'] == 'configuration_groups_v3'
     assert inspected['config']['levare_author_context'] is True
+    assert not inspected['config'].get('levare_preparation')
     assert not inspected['config'].get('levare_local_norm', False)
     assert exported['model_state_dict']['levare_group.author.weight'].count_nonzero() > 0
     assert inspected['parameter_audit']['levare_group_parameters'] > 0
@@ -158,6 +159,39 @@ def check(root):
     assert inspect_payload(read(fresh / last.name))['can_resume']
     fresh_export = read(fresh / last.name)
     assert fresh_export['config']['levare_local_norm']
+    assert fresh_export['config']['levare_preparation']
+    assert fresh_export['training_contract']['levare']['group_policy'] == 'configuration_groups_v4'
+    assert inspect_payload(fresh_export)['generation_capabilities']['levare_preparation']
+    checks = [r for r in run.progress if r.get('validation_pressure_mae') is not None]
+    assert checks
+    for row in checks:
+        assert row['validation_pressure_prior_mae'] is not None
+        if row['validation_pressure_direction'] is not None:
+            parts = [row['validation_pressure_' + field] for field in ('direction', 'flat', 'opposite')]
+            assert abs(sum(parts) - 1.) < 1.e-5
+    from maichart.composer_v2.intensity import main as predict_curve
+    with contextlib.redirect_stdout(io.StringIO()):
+        curve = predict_curve(['--checkpoint', str(fresh / inference.name), '--family', v2,
+            '--audio', str(root / 'holdout.wav'), '--bpm', '120', '--first', '0',
+            '--cache-dir', str(root / 'cache'), '--device', 'cpu', '--cpu-threads', '1',
+            '--output', str(root / 'pressure_preview.json')])
+    assert curve['points'] and curve['model_family'] == v2
+    prep = root/'add_preparation'
+    run(v2, prep, '--init-checkpoint', str(inference), '--levare-preparation', 'on',
+        '--lr', '0.000005', '--max-steps', '2')
+    added = read(prep / last.name)
+    assert inspect_payload(added)['can_resume']
+    assert added['training_contract']['levare']['preparation_base_lr'] == .0001
+    assert added['supervision_audit']['levare_preparation_updates'] == 2
+    bad_weights = dict(added['model_state_dict'])
+    del bad_weights['levare_group.preparation.translate.weight']
+    assert not inspect_payload(dict(added, model_state_dict=bad_weights))['can_generate']
+    bad_contract = dict(added['training_contract'])
+    bad_contract['levare'] = dict(bad_contract['levare'], pressure_teacher='future_version')
+    assert not inspect_payload(dict(added, training_contract=bad_contract))['valid']
+    run(v2, root/'continued_prep', '--resume', str(prep / last.name), '--lr', '0.000005', '--max-steps', '3')
+    continued = read(root/'continued_prep'/last.name)
+    assert continued['supervision_audit']['levare_preparation_updates'] == 3
     assert fresh_export['training_contract']['levare']['local_audio_normalization'] == 'layer_norm_v1'
     mismatched = dict(fresh_export['config'], levare_local_norm=False)
     assert not inspect_payload(dict(fresh_export, config=mismatched, model_config=mismatched))['valid']

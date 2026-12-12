@@ -11,7 +11,8 @@ const V2_INHERITED_LEARNING_FIELDS = [...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_
   ...V2_PREFIX_FIELDS, 'music_context', 'onset_readout', 'intensity_curve', 'rhythm_structure', 'timing_recovery', 'slide_route_learning', 'lr_decay_end_step', 'intent_policy', 'training_window_events'];
 COMPOSER_V2_FIELDS.push(...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_DEVELOPMENT_FIELDS, 'lr_decay_end_step', 'intent_policy', ...V2_PREFIX_FIELDS);
 COMPOSER_V2_FIELDS.push('slide_route_learning', 'hand_label_workers', 'training_window_events', 'validation_every_saves');
-V2_INHERITED_LEARNING_FIELDS.push('validation_every_saves');
+COMPOSER_V2_FIELDS.push('levare_preparation');
+V2_INHERITED_LEARNING_FIELDS.push('validation_every_saves','levare_preparation');
 const handPolicyNames = {contact_plan_v1:'动作预判（原版）',contact_memory_readout_v2:'预判＋手顺读出',contact_memory_v2:'预判＋手顺读出与反馈'};
 function v2FieldId(key,prefix="v2Train") { return prefix+key.split("_").map(v=>v[0].toUpperCase()+v.slice(1)).join(""); }
 function v2NumericValue(raw, label, {min=-Infinity, max=Infinity, integer=false,exclusiveMin=false}={}) {
@@ -36,10 +37,12 @@ function composerV2TrainingPayload(options={}) {
     checkpoint_dir:valueOrDefault("#checkpointDir","checkpoints/"+currentModelFamily()).trim()};
   const strings=new Set(["slide_route_learning","activation_checkpointing","music_context","lr_schedule","precision","cache_dir","audio_backend","mert_model","validation_manifest","prepare_device","device","validation_source","timing_recovery","onset_readout","rhythm_structure","intensity_curve","reviewed_reference_policy","auto_quality_policy","difficulty_source","open_mdp_dir","chartgate_dir","batch_layout","local_audio_block_beats","attention_projection_packing","decoder_flash_attention"]);
   strings.add("musical_context");
+  strings.add("levare_preparation");
   for(const key of ["musical_relation_policy", "future_configuration_policy", "spatial_policy", "finetune_scope", "intent_policy"])strings.add(key);
   strings.add("hand_plan_policy");
   for(const key of V2_PREFIX_FIELDS)strings.add(key);
   for(const key of COMPOSER_V2_FIELDS) {
+    if(key==='levare_preparation' && payload.model_family!=='levare_v2')continue;
     if(key==='song_layers' && payload.mode!=='fresh')continue;
     const raw=valueOrDefault("#"+v2FieldId(key),"").trim();
     if (['musical_context','musical_context_probability','timing_recovery'].includes(key)
@@ -351,7 +354,9 @@ function v2EvaluationSummary(task) {
   }
   if(report) {
     const probe=report.writing_probe;
-    const writing=probe?.windows?` 写法对照已检查 ${probe.windows} 段，分项结果见报告。`:probe?.status==='unsupported_checkpoint'?' 此模型没有局部写法分支。':'';
+    let writing=probe?.windows?` 写法对照已检查 ${probe.windows} 段，分项结果见报告。`:probe?.status==='unsupported_checkpoint'?' 此模型没有局部写法分支。':'';
+    const lead = probe?.preparation;
+    if (lead?.groups) writing += ` 固定相同前文，单独开关铺垫后，${lead.groups} 组中定拍前有 ${lead.changed_before} 组、定拍后有 ${lead.changed_after} 组更换了首选。次数只说明影响范围。`;
     const selections=report.sample_selection||[],charts=new Set(selections.map(row=>`${row.source}:${row.difficulty}`));
     const phase=report.metrics?.phase,checks=(report.joint_timing?.samples||[]).filter(row=>row.status==='measured');
     const songs=report.coverage?.selected_audio??report.per_song?.length;
@@ -600,6 +605,7 @@ function applyComposerV2Inspection(data) {
   saved.intent_policy = data.model_config?.intent_policy ?? 'off';
   saved.finetune_scope = data.training_contract?.finetune_scope ?? 'all';
   saved.slide_route_learning = data.training_contract?.slide_route_learning ?? 'off';
+  saved.levare_preparation = data.model_config?.levare_preparation ? 'on' : 'off';
   saved.timing_recovery = data.training_contract?.timing_recovery ?? 'off';
   saved.lr_decay_end_step = data.training_contract?.lr_decay_end_step ?? 0;
   saved.validation_every_saves = data.training_contract?.validation_every_saves ?? 1;
@@ -1287,6 +1293,27 @@ function composerV2TrainingView(task) {
   if (modelFamily === "levare_v2" && (groupMetrics || groupValidation)) {
     const choices = groupValidation?.validation_group_choices;
     const starts = groupValidation?.validation_group_starts?.all;
+    if (config.levare_preparation || groupMetrics?.levare_pressure_loss != null || groupValidation?.validation_pressure_mae != null) {
+      const direction = groupValidation?.validation_pressure_direction;
+      const percent = value => Number.isFinite(value) ? (100*value).toFixed(1)+"%" : "暂无对照";
+      const baseline = groupValidation?.validation_pressure_prior_mae;
+      cards.push(["局部压力与配置铺垫", [
+        ["有效更新步数（累计）", show(n(metrics, "levare_preparation_updates"), 0)],
+        ...(metrics?.levare_preparation_lr != null ? [["新增铺垫模块学习率", show(n(metrics, "levare_preparation_lr"), 8)]] : []),
+        ["局部压力与走势损失", show(n(groupMetrics, "levare_pressure_loss"))],
+        ["后续变化预判损失", show(n(groupMetrics, "levare_anticipation_loss"))],
+        ["铺垫写法选择损失", show(n(groupMetrics, "levare_preparation_loss"))],
+        ["验证压力误差（加权音符 / 秒）", show(n(groupValidation, "validation_pressure_mae"))],
+        ...(Number.isFinite(baseline) ? [["只用强化曲线折算时的误差", show(baseline)]] : []),
+        ["验证明显起伏方向命中率", percent(direction)],
+        ...(Number.isFinite(groupValidation?.validation_pressure_flat) ? [
+          ["预测过平 / 方向相反", percent(groupValidation.validation_pressure_flat)+" / "+percent(groupValidation.validation_pressure_opposite)]
+        ] : []),
+        ...(Number.isFinite(groupValidation?.validation_pressure_prior_direction) ? [
+          ["只用强化曲线折算时的方向命中率", percent(groupValidation.validation_pressure_prior_direction)]
+        ] : []),
+      ]]);
+    }
     cards.push(["配置组学习（本次训练均值）", [
       ["含有效配置组的更新步数（累计）", show(n(metrics, "levare_group_updates"), 0)],
       ["配置组当前学习率", show(n(metrics, "levare_group_lr"), 8)],
@@ -2397,7 +2424,7 @@ function migrateEventSetLearningDefaults(values) {
 
 const recommendedLearning = {
   v2TrainMusicContext: "auto", v2TrainRhythmStructure: "auto", v2TrainOnsetReadout: "auto",
-  v2TrainIntensityCurve: "auto", v2TrainSlideRouteLearning: "auto",
+  v2TrainIntensityCurve: "auto", v2TrainSlideRouteLearning: "auto", v2TrainLevarePreparation: "auto",
   v2TrainFutureConfigurationPolicy: "auto", v2TrainFutureConfigurationWeight: "0.05",
   v2TrainMusicalContext: "auto", v2TrainMusicalContextProbability: "0.25",
   v2TrainMusicalRelationPolicy: "auto", v2TrainMusicalRelationFraction: "0.3",
@@ -3281,6 +3308,8 @@ function updateFamilyFields() {
     element('#v2GenerateIntentHelp').textContent=groupFamily
       ? checked && !generationInspection.data?.generation_capabilities?.configuration_groups
         ? '当前权重尚未记录有效的配置组学习，自动模式按检查点可用能力运行。'
+        : checked && generationInspection.data?.generation_capabilities?.levare_preparation
+        ? '自动模式会预判后续疏密和配置变化，提前选择衔接写法。关闭构思可同时关闭配置组和铺垫引导。'
         : '自动模式根据音乐和已写动作选择配置组，关闭构思可用于对照。'
       : levare
       ? (learned.disabled
@@ -4739,6 +4768,15 @@ function updateTrainingControls() {
   }
   const upgraded = groupFamily && (currentTrainingMode() === "fresh"
     || (currentTrainingMode() === "finetune" && ["auto", "all"].includes(valueOrDefault("#v2TrainFinetuneScope", "auto"))));
+  const prep = element("#v2TrainLevarePreparation");
+  if (prep) {
+    const fromParent = currentTrainingMode() !== "fresh" && inspection?.model_config?.levare_preparation;
+    element("#levarePreparationField").hidden = !groupFamily;
+    prep.disabled = !groupFamily || v2Resume || !upgraded || Boolean(fromParent);
+    if (groupFamily && prep.disabled && !v2Resume) prep.value = "auto";
+    prep.querySelector('[value="auto"]').textContent = currentTrainingMode() === "fresh"
+      ? "自动（开启）" : fromParent ? "自动（已随检查点开启）" : "自动（沿用检查点）";
+  }
   for (const [id, levareLabel, groupLabel] of [
     ["v2TrainFutureConfigurationPolicy", "自动（新训练用乐句衔接与留白，已有模型沿用检查点）", "自动（乐句衔接与留白）"],
     ["v2TrainSpatialPolicy", "自动（新训练学习盘面走势，已有模型沿用检查点）", "自动（Slide 轨迹与前文走势）"],
@@ -4816,7 +4854,7 @@ function updateTrainingControls() {
     }
     const learnedHelp=element('#v2TrainFinetuneHelp');
     if (learnedHelp) learnedHelp.textContent = groupFamily
-      ? "从 Levare v1 或旧版 v2 升级请选择自动或全部参数，保存到新目录。首次升级时，只有新增的配置组或成稿记忆模块使用最高 20 倍学习率，上限 0.0002。已有参数沿用你设置的学习率。"
+      ? "从 Levare v1 或旧版 v2 升级请选择自动或全部参数，保存到新目录。首次升级时，新增的配置组、成稿记忆或铺垫模块可使用最高 20 倍学习率，上限 0.0002。已有参数沿用你设置的学习率。"
       : currentModelFamily()==='levare_v1'
       ? '先用人写的谱训练「学整段写法」。再用保存的检查点训练「听歌选写法」，教模型判断每段音乐适合怎么写。'
       : '首次在已有模型启用编排构思时，自动只训练构思模块，沿用检查点已有的音乐、写法和音频设置。';
@@ -5310,11 +5348,13 @@ function composerGenerationSummary(task) {
       ? "草稿复核关闭。"
       : Number.isInteger(acceptedTransactions) ? `${ending}草稿复核接受 ${acceptedTransactions} 次修改。${reports}` : "";
     const groups = report.configuration_groups;
+    const prepSummary = report.levare_preparation?.enabled
+      ? "已按后续疏密变化引导铺垫。预测和成稿曲线见生成报告。" : "";
     const reselected = Number.isInteger(groups?.changed_after_timing)
       ? `成稿回放时，确定拍位后有 ${groups.changed_after_timing} 组更换了候选写法。` : "";
     const groupSummary = groups?.enabled
       ? Number.isInteger(groups.observable)
-        ? `成稿回看中，${groups.observable} 组有可核对的动作特征，${groups.recognized} 组首选判断相符。${groups.overlapping} 组出现星轨交叠。${reselected}`
+        ? `成稿回看中，${groups.observable} 组有可核对的动作特征，${groups.recognized} 组首选判断相符。${groups.overlapping} 组出现星轨交叠。${reselected}${prepSummary}`
         : '配置组引导已启用。'
       : groups?.enabled === false ? '配置组引导关闭。' : '';
     const strict = report.strict_inner;
@@ -5410,14 +5450,118 @@ function composerGenerationSummary(task) {
   return parts.join("。 ");
 }
 
+function levarePressureView(task, report) {
+  const details = document.createElement("details");
+  details.className = "settings-section levare-pressure";
+  details.dataset.taskId = task.task_id;
+  const summary = document.createElement("summary");
+  summary.textContent = "局部压力 · 预测与成稿对照";
+  const body = document.createElement("div");
+  body.className = "settings-content";
+  const status = document.createElement("div");
+  status.className = "inline-status";
+  body.append(status);
+  details.append(summary, body);
+  let loaded = false;
+  details.addEventListener("toggle", async () => {
+    if (!details.open || loaded) return;
+    loaded = true;
+    status.textContent = "正在读取曲线…";
+    try {
+      // Status polling keeps the full recording out of the task list.
+      const full = report.points ? report :
+        (await api("/api/task?id=" + encodeURIComponent(task.task_id))).result?.composer_v2_report?.levare_preparation;
+      const points = full?.points?.filter(p => [p.time_sec, p.predicted, p.written].every(Number.isFinite));
+      if (!points?.length) throw new Error("未找到曲线，请查看本次生成的 .composer_v2.json。");
+      const duration = Math.max(.01, points.at(-1).time_sec);
+      const timeLabel = t => {
+        const stamp = Math.round(t*100);
+        return Math.floor(stamp/6000)+":"+((stamp%6000)/100).toFixed(2).padStart(5,"0");
+      };
+      const ceiling = Math.max(1, ...points.map(p => Math.max(p.predicted, p.written)));
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("viewBox", "0 0 600 144");
+      svg.setAttribute("aria-label", "局部压力。点击曲线选取时刻，下方可用方向键微调。");
+      const x = p => 600*p.time_sec/duration;
+      function line(coords, color, dashed=false) {
+        const curve = document.createElementNS(svg.namespaceURI, "polyline");
+        curve.setAttribute("fill", "none");
+        curve.setAttribute("stroke", color);
+        curve.setAttribute("stroke-width", "1.7");
+        curve.setAttribute("vector-effect", "non-scaling-stroke");
+        if (dashed) curve.setAttribute("stroke-dasharray", "5 3");
+        curve.setAttribute("points", coords);
+        svg.append(curve);
+        return curve;
+      }
+      const path = key => points.map(p => x(p)+","+(140-136*p[key]/ceiling)).join(" ");
+      line(path("written"), "#007664");
+      line(path("predicted"), "#7542bd", true);
+      const marker = line("", "#293f44");
+      const slider = document.createElement("input");
+      slider.type = "range";
+      slider.min = "0"; slider.max = String(duration); slider.step = "any";
+      slider.setAttribute("aria-label", "选择对照时刻");
+      let selected = 0;
+      const select = index => {
+        selected = Math.max(0, Math.min(index, points.length-1));
+        const p = points[selected];
+        slider.value = String(p.time_sec);
+        marker.setAttribute("points", x(p)+",0 "+x(p)+",144");
+        status.textContent = timeLabel(p.time_sec)+" / "+timeLabel(duration)+"\n预测 "+p.predicted.toFixed(2)
+          +"（紫虚线） · 成稿 "+p.written.toFixed(2)+"（绿实线）";
+        slider.setAttribute("aria-valuetext", status.textContent);
+      };
+      const seek = t => select(points.reduce((best, p, i) =>
+        Math.abs(p.time_sec-t)<Math.abs(points[best].time_sec-t) ? i : best, 0));
+      slider.addEventListener("input", () => seek(Number(slider.value)));
+      slider.addEventListener("keydown", event => {
+        if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+          event.preventDefault();
+          select(selected + (event.key === "ArrowLeft" ? -1 : 1));
+        }
+      });
+      svg.addEventListener("pointerdown", event => {
+        const rect = svg.getBoundingClientRect();
+        seek(duration * (event.clientX-rect.left)/rect.width);
+      });
+      const jump = document.createElement("button");
+      jump.type = "button"; jump.className = "secondary-button";
+      jump.textContent = "在谱面预览中定位";
+      jump.addEventListener("click", guard(async () => {
+        const t = points[selected].time_sec;
+        const preview = globalThis.ChartPreview;
+        if (!preview) throw new Error("播放器尚未加载。");
+        await preview.openTask(task);
+        if (preview.getEntry()?.task_id !== task.task_id) throw new Error("未能打开对应谱面。");
+        await preview.seek(t);
+      }));
+      const info = document.createElement("small");
+      info.textContent = "单位为加权音符 / 秒。同押额外计权，不代表手部负荷。"
+        + (full.enabled ? "" : "本次仅展示预测，未启用铺垫引导。");
+      body.append(svg, slider, info, jump);
+      select(points.reduce((best, p, i) => p.predicted>points[best].predicted ? i : best, 0));
+    } catch (error) {
+      loaded = false;
+      status.textContent = error.message;
+    }
+  });
+  return details;
+}
+
 function renderTaskResults(task) {
   const container = element("#taskResults");
   if (!container) return;
+  const priorPressure = container.querySelector(".levare-pressure");
   container.replaceChildren();
   const composerSummary=composerGenerationSummary(task);
   if (composerSummary) {
       const notice=document.createElement("p");notice.className="inline-status"+(task.result?.composer_v2_report?.accepted_with_conflicts_count>0?" warn":"");
     notice.textContent=composerSummary;container.appendChild(notice);
+  }
+  const pressure = task.result?.composer_v2_report?.levare_preparation;
+  if (task.kind === "composer_v2_generate" && task.status === "completed" && pressure) {
+    container.append(priorPressure?.dataset.taskId === task.task_id ? priorPressure : levarePressureView(task, pressure));
   }
     if(task.kind==='composer_v2_generate' && task.result?.composer_v2_report?.conflict_report) {
       const link=document.createElement('a');
@@ -7200,7 +7344,8 @@ async function inspectGenerationCheckpoint() {
     const box = element("#generationPlannerStatus");
     if (box) box.textContent = data.valid
       ? [label, data.generation_capabilities?.continuous_time ? "连续事件" : "旧版窗口",
-         data.generation_capabilities?.configuration_groups ? "配置组学习可用" : ""].filter(Boolean).join(" · ")
+         data.generation_capabilities?.configuration_groups ? "配置组学习可用" : "",
+         data.generation_capabilities?.levare_preparation ? "局部压力与铺垫可用" : ""].filter(Boolean).join(" · ")
       : "请检查模型族与所选权重是否匹配。";
     window.MaichartWorkflow?.refresh();
     return data;
@@ -7447,6 +7592,9 @@ async function submitTrain(options = {}) {
     if(options.autoPreprocess)throw new Error("请先准备训练清单。");
     const backend=await api("/api/status");
     if (payload.model_family === "levare_v2" && !backend.training_capabilities?.levare_v2_training) throw new Error("请重启 WebUI 后台以载入 Levare v2 训练。");
+    if (payload.model_family === "levare_v2" && !backend.training_capabilities?.levare_v2_preparation
+        && (payload.levare_preparation === "on" || (payload.mode === "fresh" && payload.levare_preparation !== "off")))
+      throw new Error("请重启 WebUI 后台以载入局部压力与铺垫学习。");
     if (payload.validation_every_saves != null && payload.validation_every_saves !== 1
         && !backend.training_capabilities?.composer_v2_validation_every_saves)
       throw new Error("请重启 WebUI 后台以使用自定义轮中验证频率。");

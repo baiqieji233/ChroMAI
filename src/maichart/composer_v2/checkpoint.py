@@ -111,6 +111,10 @@ def _group_updates(family, model_fields, weights, errors):
     from maichart.levare.groups import ConfigurationGroups
     parallel = model_fields.get('levare_parallel_sweeps', False)
     author = model_fields.get('levare_author_context', False)
+    preparation = model_fields.get('levare_preparation', False)
+    if type(preparation) is not bool or preparation and not author:
+        errors.append('Levare v2 局部压力与铺垫配置无效')
+        return 0
     if type(author) is not bool or author and not (parallel and model_fields.get('levare_action_selection')):
         errors.append('Levare v2 分段成稿记忆设置无效')
         return 0
@@ -118,7 +122,8 @@ def _group_updates(family, model_fields, weights, errors):
         errors.append('Levare v2 并行扫键设置无效')
         return 0
     with torch.device('meta'):
-        expected = ConfigurationGroups(width, parallel_sweeps=parallel, author_context=author).state_dict()
+        expected = ConfigurationGroups(width, parallel_sweeps=parallel, author_context=author,
+                                       preparation=preparation).state_dict()
     if supplied.keys() != expected.keys() or any(
         not isinstance(supplied[k], torch.Tensor) or supplied[k].shape != v.shape
         for k, v in expected.items()
@@ -129,6 +134,11 @@ def _group_updates(family, model_fields, weights, errors):
     if counter.dtype != torch.long or counter.device.type == 'meta' or int(counter) < 0:
         errors.append('Levare v2 配置组更新计数无效')
         return 0
+    if preparation:
+        count = supplied['preparation.updates']
+        if count.dtype != torch.long or count.device.type == 'meta' or int(count) < 0:
+            errors.append('Levare v2 铺垫更新计数无效')
+            return 0
     return int(counter)
 
 
@@ -157,6 +167,14 @@ def inspect_payload(payload):
     group_updates = _group_updates(family, model_fields, weights if isinstance(weights, dict) else {}, errors)
     local_norm = model_fields.get('levare_local_norm', False)
     levare_contract = saved_training.get('levare')
+    preparation = model_fields.get('levare_preparation', False)
+    if preparation or isinstance(levare_contract, dict) and 'preparation' in levare_contract:
+        from maichart.levare.pressure import POLICY, VERSION
+        from maichart.levare.landmarks import VERSION as MUSIC_VERSION
+        if (family != LEVARE_V2_FAMILY or preparation is not True or not isinstance(levare_contract, dict)
+                or levare_contract.get('preparation') != POLICY or levare_contract.get('pressure_teacher') != VERSION
+                or levare_contract.get('audio_evidence') != MUSIC_VERSION):
+            errors.append('局部压力、铺垫学习与音乐参考版本不匹配')
     if (type(local_norm) is not bool
             or local_norm and (family != LEVARE_V2_FAMILY or not model_fields.get('levare_author_context'))
             or isinstance(levare_contract, dict) and levare_contract.get('local_audio_normalization') != (
@@ -346,6 +364,7 @@ def inspect_payload(payload):
             levare_phrase_writer=phrase_writer and family != LEVARE_V2_FAMILY,
             configuration_groups=not errors and family == LEVARE_V2_FAMILY,
             levare_group_updates=group_updates,
+            levare_preparation=bool(not errors and preparation),
             spatial_policy=spatial,
             future_configuration_policy=future_policy, future_configuration_weight=future_weight,
             future_configuration_train_view_fraction=future_train_view_fraction, finetune_scope=scope),
@@ -360,6 +379,8 @@ def inspect_payload(payload):
         generation_capabilities=dict(component_sequence=True,fine_note_strength=False,local_onset_guidance=False,
             levare_review=family in LEVARE_FAMILIES, phrase_intent=family in LEVARE_FAMILIES or intent == intent_policy.POLICY,
             configuration_groups=not errors and group_updates > 0,
+            levare_preparation=bool(not errors and preparation and group_updates > 0
+                                    and int(weights['levare_group.preparation.updates']) > 0),
             levare_phrase_codes=phrase_selector and family != LEVARE_V2_FAMILY,
             local_writing_condition=future_policy in AUDIO_WRITING_POLICIES,
             motion_and_entry_condition=future_policy in MOTION_WRITING_POLICIES,

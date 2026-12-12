@@ -15,6 +15,15 @@ def compare(model, dataset, song, song_index, item, batch):
     targets, weights = item['writing_targets'], item['writing_weights']
     valid = weights.gt(0)
     cache = model.encode_audio(batch)
+    check_lead = (getattr(model.config, 'levare_preparation', False) and batch.get('group_ready', True)
+                  and 'levare_group_facts' in batch and int(model.levare_group.preparation.updates) > 0)
+    if check_lead:
+        # Share exactly the same recording, reference, prefix and conditional
+        # controls. Neither arm receives the authored answer for this test.
+        plan = cache['levare_plan']
+        live = model.levare_group(batch, plan)
+        muted = model.levare_group(batch, dict(plan, prep_signal=torch.zeros_like(plan['prep_signal'])))
+        cache = dict(cache, configuration_groups=live)
     predicted = cache['writing_logits'].float().sigmoid()
     ordinary = model.decode(batch, cache, incremental=False).float()
     end = max(1, int(np.floor(float(song.end_beat))))
@@ -45,6 +54,12 @@ def compare(model, dataset, song, song_index, item, batch):
                 else head.project(torch.zeros_like(predicted), geometry=geometry))
     modes = {'predicted': None, 'authored_hint': head.project(oracle, geometry=geometry),
              'disabled': disabled}
+    if check_lead:
+        modes['without_preparation'] = dict(configuration_groups=muted)
+        trusted = batch['levare_group_weight'] > 0
+        errors.update(lead_count=int(trusted.sum()),
+                      lead_before=int(((live['initial_choice'] != muted['initial_choice']) & trusted).sum()),
+                      lead_after=int(((live['choice'] != muted['choice']) & trusted).sum()))
     metrics = {}
     for name, change in modes.items():
         logits = ordinary if change is None else model.decode(batch, {**cache, **change}, incremental=False).float()
@@ -57,8 +72,19 @@ def compare(model, dataset, song, song_index, item, batch):
 
 def summarize(errors, metrics, windows):
     mass = errors['mass']
-    return dict(windows=windows, feature_weight=mass,
+    summary = dict(windows=windows, feature_weight=mass,
                 plan_brier={k:errors[k]/mass if mass else None for k in ('local','other_music')},
                 execution={k:dict(tokens=v['count'], mean_nll=v['nll']/v['count'] if v['count'] else None)
                            for k,v in metrics.items()},
                 scope='teacher_forced_same_prefix; authored_hint_is_diagnostic_only')
+    if 'lead_count' in errors:
+        gains = {}
+        for role in ('layout', 'entry'):
+            scores = summary['execution']
+            prediction = scores.get('predicted_' + role, {}).get('mean_nll')
+            control = scores.get('without_preparation_' + role, {}).get('mean_nll')
+            if prediction is not None and control is not None:
+                gains[role] = control - prediction
+        summary['preparation'] = dict(groups=errors['lead_count'], changed_before=errors['lead_before'],
+                                      changed_after=errors['lead_after'], nll_improvement=gains)
+    return summary

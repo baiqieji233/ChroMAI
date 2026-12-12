@@ -167,6 +167,10 @@ def _training_peak(config, vocab, parameters, trainable, batch, act_bytes, recom
             # Event-only features, alternatives and group state scale with events.
             group_elements = 2 * 96 * 8 + 3 * 32 + 4 * 96
             extra += act_bytes * (sequence * width + batch * events * group_elements)
+            if config.levare_preparation:
+                # Small pressure readouts reuse the encoded music. Additional
+                # raw peaks do not participate in whole-song self-attention.
+                extra += batch * (2 * MAX_CANDIDATES * 384 + events * 256) * 4
         backward_peak += extra
         if long_batch:
             extra_decoder = 4 * sequence * width * config.layers if recompute == 'auxiliary' else decoder_saved

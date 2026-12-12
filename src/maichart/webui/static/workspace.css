@@ -122,6 +122,12 @@ body { font-family: "Microsoft YaHei UI", "Microsoft YaHei", system-ui, -apple-s
 #expandLogsButton { grid-column: 1 / -1; }
 .task-summary { flex-wrap: wrap; overflow-wrap: anywhere; }
 .task-panel .inline-status { overflow-wrap: anywhere; }
+.results .levare-pressure { width: 100%; min-width: 0; margin: 0; }
+.levare-pressure .settings-content { display: grid; gap: 8px; }
+.levare-pressure svg { width: 100%; background: #f5faf8; cursor: crosshair; }
+.levare-pressure small { color: var(--muted); }
+.levare-pressure button { justify-self: start; }
+.levare-pressure input[type=range] { width: 100%; margin: 0; }
 .task-panel .settings-content { padding: 10px; }
 .task-panel .section-heading h2 { font-size: 17px; }
 .task-panel .section-heading { margin-bottom: 10px; }

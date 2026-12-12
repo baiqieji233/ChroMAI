@@ -104,6 +104,12 @@ respective contributors under GPL-3.0-or-later. See the upstream
 [license](https://github.com/inm2002/chartgate/blob/44d07804de32e66fc66f93c98ab67e2a981b7753/LICENSE)
 and [third-party notices](https://github.com/inm2002/chartgate/blob/44d07804de32e66fc66f93c98ab67e2a981b7753/THIRD_PARTY_NOTICES.md).
 
+Levare v2 also computes a local pressure statistic from ChroMAI event data.
+It follows the weighted note counts and adaptive time window described by
+[Chart;Gate's review metric](https://github.com/inm2002/chartgate/blob/44d07804de32e66fc66f93c98ab67e2a981b7753/wwwroot/python/maimai_style/web_review.py).
+This calculation uses ChroMAI's own parser and NumPy. It requires no
+Chart;Gate model, checkout or runtime.
+
 ## Optional open-mdp difficulty estimation
 
 Composer v2 can also use a separately obtained local checkout of

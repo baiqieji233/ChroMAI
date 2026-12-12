@@ -32,6 +32,7 @@ class Levare(ComposerV2):
     def __init__(self, config, codec):
         super().__init__(config, codec)
         for layer in self.decoder:
+            layer.implicit_causal = config.levare_preparation
             layer.local_attention.efficient_fp32_bias = True
             if layer.song_attention is not None:
                 layer.song_attention.efficient_fp32_bias = True
@@ -79,7 +80,8 @@ class Levare(ComposerV2):
             from .groups import ConfigurationGroups, KINDS, PATHS
             from maichart.composer_v2.motion_writing import SHAPES
             self.levare_group = ConfigurationGroups(width, parallel_sweeps=config.levare_parallel_sweeps,
-                                                    author_context=config.levare_author_context)
+                                                    author_context=config.levare_author_context,
+                                                    preparation=config.levare_preparation)
             components = {f'P:{i+1}': i for i in range(8)}
             components.update({f'N:{kind}': 8+i for i, kind in enumerate(KINDS)})
             components.update({f'S:{token}': 8+len(KINDS)+PATHS.index(shape)
@@ -322,6 +324,12 @@ class Levare(ComposerV2):
                     strength=importance.clamp_min(0.), active=active,
                     global_music=global_music, vectors=vectors, ops=ops, music_beats=batch['levare_music_beats'], repeat=batch['levare_music_repeat'],
                     code_scores=scores, mask=mask)
+        if self.config.levare_preparation:
+            # This path reads ONLY music and conditions, before any teacher
+            # plans, sections or future chart events can enter a readout.
+            plan.update(self.levare_group.preparation.forecast(states, batch))
+            if not self.training and batch.get('levare_score_only') and 'levare_pressure_prior' in batch:
+                plan['prep_prior'] = batch['levare_pressure_prior']
         if evidence is not None:
             plan['action_evidence'] = evidence
             plan['action_lift'] = lift
@@ -430,6 +438,17 @@ class Levare(ComposerV2):
                     rates=rates.lerp(batch['curve_section_override'][...,0],batch.get('intensity_strength',1.))
                 density = section_event_density(rates, batch['curve_widths'], batch)
             batch=dict(batch,section_density=density)
+            if self.config.levare_preparation:
+                from .preparation import pressure_prior
+                # Never read curve_counts or the teacher-hinted writer context.
+                # Apply a user's already resolved edit once at native resolution.
+                source = cache['curve_rates'].detach()
+                if 'curve_edit' in batch:
+                    source = batch['curve_edit'].section_rates
+                elif 'curve_section_override' in batch:
+                    source = source.lerp(batch['curve_section_override'], batch.get('intensity_strength', 1.))
+                batch['levare_pressure_prior'] = pressure_prior(
+                    source, batch['curve_widths'], batch['levare_prep_seconds'])
         # The author and the global plan must see the same partial controls.
         # Sampling the missing-control mask twice can give them different briefs.
         if 'condition' not in cache:
@@ -1003,6 +1022,12 @@ class Levare(ComposerV2):
             if not self.training:
                 result['levare_group_choices'] = group_output['choice']
         plan = cache['levare_plan']
+        if self.config.levare_preparation and 'levare_prep_target' in batch:
+            if not self.training and batch.get('levare_score_only'):
+                from .preparation import validation_totals
+                result['levare_pressure_stats'] = validation_totals(plan, batch)
+            else:
+                result.update(self.levare_group.preparation.forecast_loss(plan, batch))
         if 'labels' not in batch or (not self.training and batch.get('levare_score_only')):
             return result
         if self.training and self.config.levare_action_grounding and batch.get('levare_writer_pairs'):
@@ -1100,7 +1125,11 @@ class Levare(ComposerV2):
             for name in ('levare_group_mass', 'levare_group_loss', 'levare_recognition_loss',
                          'levare_selection_group_loss', 'levare_interaction_loss', 'levare_execution_loss'):
                 metrics[name] = output[name].detach()
-        for name, strength in (('levare_audio_loss', .04), ('levare_plan_loss', .12), ('levare_writer_pair_loss', .06),
+        if 'levare_pressure_mass' in output:
+            metrics['levare_pressure_mass'] = output['levare_pressure_mass']
+        for name, strength in (('levare_pressure_loss', .06), ('levare_anticipation_loss', .04),
+                               ('levare_preparation_loss', .04),
+                               ('levare_audio_loss', .04), ('levare_plan_loss', .12), ('levare_writer_pair_loss', .06),
                                ('levare_selection_loss', .15),
                                ('levare_editor_loss', .08), ('levare_preference_loss', .12)):
             if name in output:
@@ -1118,7 +1147,8 @@ class Levare(ComposerV2):
         key = getattr(song, 'stream_cache_key', None) or _song_cache_key(song)
         shared = next((values[0] for identity, values in self._levare_cache.items() if identity[0] == key), None)
         if shared is None:
-            batch = {name: value[None].to(device) for name, value in audio_evidence(song).items()}
+            evidence = audio_evidence(song, preparation=self.config.levare_preparation)
+            batch = {name: value[None].to(device) for name, value in evidence.items()}
             music, _, _ = self._music(batch)
             grid, repeat = batch['levare_music_beats'], batch['levare_music_repeat']
             mask = batch['levare_music_mask']

@@ -28,7 +28,8 @@ def load_reader(path):
     config = status['model_config']
     if not config.get('levare_author_context'):
         raise ValueError('请使用含分段成稿记忆的 Levare v2 权重。省略 --checkpoint 可以只检查谱面结构。')
-    reader = ConfigurationGroups(config['d_model'], parallel_sweeps=True, author_context=True)
+    reader = ConfigurationGroups(config['d_model'], parallel_sweeps=True, author_context=True,
+                                 preparation=config.get('levare_preparation', False))
     reader.load_state_dict({k.removeprefix('levare_group.'): v for k,v in payload['model_state_dict'].items()
                             if k.startswith('levare_group.')}, strict=True)
     return reader.eval()

@@ -199,7 +199,8 @@ class EventSampler(WindowSampler):
                 self.batch.get('intent_mode','auto') == 'auto' and self.batch.get('intent_strength',1.) > 0):
             from maichart.levare.group_data import StreamingGroups
             self._group_timeline = StreamingGroups(self._group_snapshot, self.codec, self.song.clock,
-                                                    self.model.levare_group, self.batch, self.cache['levare_plan'])
+                                                    self.model.levare_group, self.batch, self.cache['levare_plan'],
+                                                    getattr(self.model, '_decoder_runtime', None))
         self._committed_query=None
         self._step_music=None
         self._clock_states=[];self._clocks=[]
@@ -974,16 +975,13 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     song.summary=dict(audio.summary(160));song.summary['beats']=_beats_at_seconds(clock,song.summary['times_sec'])
     dataset_type = StreamDataset
     if levare:
-        from maichart.levare.family import dataset_type as levare_dataset
+        from maichart.levare.family import dataset_type as levare_dataset, group_options
         from .stream_data import _song_cache_key
         dataset_type = levare_dataset(family)
         song.stream_cache_key = _song_cache_key(song)
     dataset=dataset_type.__new__(dataset_type)
-    if getattr(config, 'levare_parallel_sweeps', False):
-        dataset.parallel_sweeps = True
-    if getattr(config, 'levare_author_context', False):
-        dataset.author_context = True
     if levare:
+        vars(dataset).update(group_options(config))
         dataset.cache_dir = getattr(args, 'cache_dir', None)
     dataset.codec=codec;dataset.max_tokens=config.max_tokens;dataset.history_beats=config.history_beats
     dataset.window_beats=config.window_beats;dataset.future_beats=config.future_beats
@@ -1526,6 +1524,10 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         from maichart.levare.group_data import report_groups
         report['configuration_groups'] = report_groups(points, clock, model, levare_plan,
                                                        sampler_options['intent_options'])
+        if levare_plan is not None and 'prep_raw' in levare_plan:
+            from maichart.levare.preparation import report as preparation_report
+            active = report['configuration_groups']['enabled'] and int(model.levare_group.preparation.updates) > 0
+            report['levare_preparation'] = preparation_report(levare_plan, points, clock, enabled=active)
     if levare:
         report['levare_review'] = levare_review_report
         report['rhythm_structure'] = dict(policy='levare_acoustic_reference_v1',

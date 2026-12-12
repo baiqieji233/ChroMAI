@@ -40,6 +40,25 @@ FUTURE_CONFIGURATION_TRAIN_VIEW_FRACTION = .25
 FINETUNE_SCOPE_CHOICES = ('auto', 'all', 'music_reading', 'intent_only', 'levare_selection', *PHRASE_SCOPES)
 
 
+def resolve_preparation(requested, family, mode, saved, scope):
+    """Fresh v2 opts in. An exact resume cannot change the acoustic grid."""
+    if requested not in ('auto', 'on', 'off'):
+        raise ValueError('未知的局部压力与铺垫学习选项')
+    inherited = (saved or {}).get('levare_preparation', False)
+    enabled = requested == 'on'
+    if requested == 'auto':
+        enabled = family == LEVARE_V2_FAMILY and (mode == 'fresh' or inherited)
+    if enabled and family != LEVARE_V2_FAMILY:
+        raise ValueError('局部压力与铺垫学习仅用于 Levare v2')
+    if mode == 'resume' and enabled != inherited:
+        raise ValueError('断点续训须沿用原局部压力与铺垫设置。升级请在新目录微调。')
+    if inherited and not enabled:
+        raise ValueError('已有铺垫权重须保留。生成时可以在编排构思中关闭引导。')
+    if enabled and not inherited and scope != 'all':
+        raise ValueError('首次启用局部压力与铺垫学习时请将微调范围设为「全部参数」。')
+    return enabled
+
+
 def resolve_levare_options(payload, family, mode):
     """Resolve the same learning switches in the workbench, preflight and trainer."""
     if family not in LEVARE_FAMILIES:

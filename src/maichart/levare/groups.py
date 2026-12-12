@@ -60,6 +60,8 @@ def writer_columns(codec, components):
 
 
 def group_policy(config):
+    if config.get('levare_preparation'):
+        return 'configuration_groups_v4'
     if config.get('levare_author_context'):
         return 'configuration_groups_v3'
     return 'configuration_groups_v2' if config.get('levare_parallel_sweeps') else 'configuration_groups_v1'
@@ -137,12 +139,16 @@ class ConfigurationGroups(nn.Module):
     future groups but its codes are used only in explicitly scheduled exercises.
     """
 
-    def __init__(self, width, *, parallel_sweeps=False, author_context=False):
+    def __init__(self, width, *, parallel_sweeps=False, author_context=False, preparation=False):
         super().__init__()
         self.register_buffer('updates', torch.zeros((), dtype=torch.long))
         self.progress = 0.
         self.parallel_sweeps = parallel_sweeps
         self.author_context = author_context
+        if preparation:
+            from .preparation import Preparation
+            with torch.random.fork_rng(devices=[]):
+                self.preparation = Preparation(32, 96, LATENT, width)
         self.relations = (*RELATIONS, *PARALLEL_RELATIONS) if parallel_sweeps else RELATIONS
         self.shapes = (*SHAPE, *PARALLEL_MOTION) if parallel_sweeps else SHAPE
         self.encoder = nn.Sequential(nn.Linear(PARALLEL_WIDTH if parallel_sweeps else WIDTH, 96),
@@ -608,9 +614,13 @@ class ConfigurationGroups(nn.Module):
             context = torch.cat((authored, paired, profile - authored[..., :len(PROFILE)], upcoming_change,
                                  opening.detach().sigmoid()), -1)
             hidden = hidden + .5 * self.author(context).tanh()
+        preference = direct = None
+        if hasattr(self, 'preparation'):
+            guide, preference, direct = self.preparation.read(plan, clocks[..., 0])
+            hidden = hidden + .35 * guide
         proposals = self.propose(hidden).float().reshape(*hidden.shape[:2], CHOICES, LATENT).tanh()
         scores = self.rank(hidden).float()
-        return hidden, proposals, scores, encoded, active, close, left, opening
+        return hidden, proposals, scores, encoded, active, close, left, opening, preference, direct
 
     def _select(self, scores, proposals, batch, anchor):
         logits = scores[..., :CHOICES]
@@ -738,7 +748,7 @@ class ConfigurationGroups(nn.Module):
         return (cuts == cuts[row, anchor, None]) & valid
 
     def _learn(self, batch, outputs, observed, arrived=None, adjustment=None):
-        hidden, proposals, scores, encoded, membership, close, _, opening = outputs
+        hidden, proposals, scores, encoded, membership, close, _, opening, preference, _ = outputs
         truth = batch['levare_group_facts'][:, HISTORY:]
         weight = batch['levare_group_weight'][:, :-1] * truth[..., -1]
         if 'sample_weight' in batch:
@@ -877,6 +887,11 @@ class ConfigurationGroups(nn.Module):
                        levare_interaction_loss=contact.detach(), levare_execution_loss=execution.detach())
         if ranks is not None:
             metrics['levare_start_ranks'] = ranks
+        if hasattr(self, 'preparation') and 'levare_prep_response' in batch:
+            metrics['levare_preparation_loss'] = self.preparation.response_loss(
+                reference, proposals[:, :-1], scores[:, :-1],
+                arrived[:, :-1] if arrived is not None else None, batch['levare_prep_response'], weight,
+                preference[:, :-1])
         return reference, metrics
 
     def _start_adjustment(self, landing):
@@ -894,32 +909,45 @@ class ConfigurationGroups(nn.Module):
         if adjustment is None:
             adjustment = self._start_adjustment(landing)
         cue = torch.cat((hidden, change, landing[..., 1:], adjustment.detach().tanh()), -1)
-        return scores + self.arrival(cue).float()
+        direct = None
+        if hasattr(self, 'preparation'):
+            _, preference, direct = self.preparation.read(plan, landing[..., 0])
+            scores = scores + self.preparation.bonus(proposals, preference)
+        return scores + self.arrival(cue).float(), direct
 
-    def _project(self, hidden, code, facts):
+    def _project(self, hidden, code, facts, direct=None):
         delta = self.write(torch.cat((hidden, code), -1)).tanh() * .35
+        if direct is not None:
+            density = facts[:, HISTORY-1:, INDEX['density']:INDEX['density']+1]
+            delta = delta + self.preparation.writer(direct, density)
         actions = self._action_delta(code, facts)
         return torch.cat((delta, actions.to(delta.dtype)), -1)
 
     def arrive_stream(self, prepared, landing, plan, batch, facts):
         hidden, proposals, _, anchor = prepared
-        scores = self._arrive(prepared, landing, plan)
+        scores, direct = self._arrive(prepared, landing, plan)
         code, _ = self._select(scores, proposals, batch, anchor)
         if 'levare_group_override' in batch:
             code = batch['levare_group_override'].expand_as(code)
-        return self._project(hidden, code, facts)
+        return self._project(hidden, code, facts, direct)
 
     def forward(self, batch, plan, *, learn=False):
         outputs = self.propose_groups(batch['levare_group_facts'], batch['levare_group_clock'], plan,
                                       batch.get('levare_author'))
-        hidden, proposals, scores, _, active, close, anchor, _ = outputs
-        chosen, indices = self._select(scores, proposals, batch, anchor)
+        hidden, proposals, scores, _, active, close, anchor, _, preference, direct = outputs
+        # Re-evaluate the same candidates at the chosen beat. Do not add
+        # the pre-timing vote a second time or store it in the next event.
         prepared = (hidden, proposals, scores, anchor)
+        if preference is not None:
+            scores = scores + self.preparation.bonus(proposals, preference)
+            outputs = (*outputs[:2], scores, *outputs[3:])
+        chosen, indices = self._select(scores, proposals, batch, anchor)
         initial, early = indices, chosen
+        early_cue = direct
         arrived = adjustment = None
         if self.author_context and 'levare_landing' in batch:
             adjustment = self._start_adjustment(batch['levare_landing'])
-            arrived = self._arrive(prepared, batch['levare_landing'], plan, adjustment)
+            arrived, direct = self._arrive(prepared, batch['levare_landing'], plan, adjustment)
             chosen, indices = self._select(arrived, proposals, batch, anchor)
         metrics = {}
         causal = chosen
@@ -939,16 +967,16 @@ class ConfigurationGroups(nn.Module):
             # A demonstration summarizes a whole future movement. Teach its
             # output mapping at this decision only, never store the answer in
             # a decoder state that subsequent time predictions can attend to.
-            auxiliary = self._project(hidden, causal, facts)
+            auxiliary = self._project(hidden, causal, facts, direct)
             delta = torch.cat((auxiliary[..., :self.write.out_features],
                                self._action_delta(chosen, facts).to(auxiliary.dtype)), -1)
         else:
-            delta = self._project(hidden, chosen, facts)
-            auxiliary = delta if causal is chosen else self._project(hidden, causal, facts)
+            delta = self._project(hidden, chosen, facts, direct)
+            auxiliary = delta if causal is chosen else self._project(hidden, causal, facts, direct)
         if arrived is not None:
             # Before F: only the initial score and completed prefix are
             # available. Even scheduled demonstrations are post-time only.
-            before = self._project(hidden, early, facts)
+            before = self._project(hidden, early, facts, early_cue)
             delta = torch.stack((before, delta), 2).flatten(1, 2)
             auxiliary = delta if causal is chosen else torch.stack((before, auxiliary), 2).flatten(1, 2)
             scores = arrived
