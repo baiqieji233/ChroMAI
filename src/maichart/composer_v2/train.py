@@ -431,8 +431,13 @@ def _validate(model,loader,device,precision,maximum):
     if has_groups:
         group_totals = torch.zeros(1 + len(GROUP_LOSSES), device=device)
         from maichart.levare.groups import CHOICES
-        relations = model.levare_group.relations
-        recognized = torch.zeros(2 + 2 * len(relations) + CHOICES, device=device, dtype=torch.long)
+        relations = model.levare_group.review_relations
+        multilabel = model.levare_group.author_context
+        if multilabel:
+            from maichart.levare.group_data import STARTS
+            start_totals = torch.zeros(5, len(STARTS), device=device)
+        recognized = torch.zeros(2 + (4 if multilabel else 2) * len(relations) + CHOICES,
+                                 device=device, dtype=torch.long)
     future_configuration_numerator=torch.zeros((),device=device)
     if has_intent:
         intent_totals = torch.zeros(len(intent_policy.METRICS), device=device)
@@ -463,6 +468,8 @@ def _validate(model,loader,device,precision,maximum):
                 batch = dict(batch)
                 _select_loss_positions(batch)
             batch=_device_batch(batch,device)
+            if getattr(model.config, 'family', None) in LEVARE_FAMILIES and not free_phrases:
+                batch['levare_score_only'] = True
             if has_intent:
                 batch['intent_mode'] = 'soft'
             with _autocast(device,precision):
@@ -477,7 +484,9 @@ def _validate(model,loader,device,precision,maximum):
             finite=finite&torch.isfinite(loss)
             if has_groups and 'levare_group_mass' in metrics:
                 recognized += model.levare_group.validation_counts(
-                    batch, output['levare_group_choices'], breakdown=True)
+                    batch, output['levare_group_choices'], breakdown=True, multilabel=multilabel)
+                if multilabel and 'levare_start_ranks' in output:
+                    start_totals += output['levare_start_ranks']
                 supervised = metrics['levare_group_mass']
                 group_totals[0] += supervised
                 group_totals[1:] += supervised * torch.stack([metrics[key] for key in GROUP_LOSSES])
@@ -537,8 +546,19 @@ def _validate(model,loader,device,precision,maximum):
         hits, eligible, *detail = recognized.tolist()
         n = len(relations)
         breakdown = {name: dict(hits=detail[i], total=detail[n+i]) for i, name in enumerate(relations)}
+        if multilabel:
+            for i, name in enumerate(relations):
+                breakdown[name].update(detected=detail[2*n+i], predicted=detail[3*n+i])
+            rank_values = {}
+            for name, (before, after, prior, timed_prior, count) in zip((*STARTS, 'all'),
+                    torch.cat((start_totals, start_totals.sum(1, keepdim=True)), 1).T.tolist()):
+                rank_values[name] = dict(count=int(count), before=before/count if count else None,
+                                         after=after/count if count else None,
+                                         history_before=prior/count if count else None,
+                                         history_after=timed_prior/count if count else None)
+            model.validation_intent_metrics['validation_group_starts'] = rank_values
         model.validation_intent_metrics.update(validation_group_hits=hits, validation_group_examples=eligible,
-                                               validation_group_choices=detail[2*n:], validation_group_relations=breakdown)
+                                               validation_group_choices=detail[-CHOICES:], validation_group_relations=breakdown)
         model.validation_intent_metrics['validation_levare_group_mass'] = supervised
         model.validation_intent_metrics.update({
             'validation_' + key: value / supervised if supervised else None
@@ -963,15 +983,23 @@ def _train(args):
         parallel_sweeps = family == LEVARE_V2_FAMILY and (
             parent_model.get('levare_parallel_sweeps', False)
             or (not args.resume and args.finetune_scope == 'all'))
+        author_context = family == LEVARE_V2_FAMILY and (
+            parent_model.get('levare_author_context', False)
+            or (not args.resume and args.finetune_scope == 'all'))
         config = ComposerV2Config.from_dict(dict(config.to_dict(), family=family, levare_action_grounding=grounded,
             levare_action_selection=selection, levare_phrase_codes=phrase_training or parent_model.get('levare_phrase_codes', False),
-            levare_parallel_sweeps=parallel_sweeps))
+            levare_parallel_sweeps=parallel_sweeps, levare_author_context=author_context,
+            # A pretrained decoder expects the exact scale it learned.
+            levare_local_norm=parent_model.get('levare_local_norm', False) if parent else author_context))
     parent_config = ComposerV2Config.from_dict(parent.get('model_config') or parent.get('config')).to_dict() if parent else None
     comparable_config = dict(config.to_dict())
     parallel_migration = bool(parent and config.levare_parallel_sweeps
                               and not parent_config.get('levare_parallel_sweeps'))
     if parallel_migration:
         comparable_config.pop('levare_parallel_sweeps')
+    author_migration = bool(parent and config.levare_author_context and not parent_config.get('levare_author_context'))
+    if author_migration:
+        comparable_config.pop('levare_author_context')
     if group_migration:
         comparable_config['family'] = LEVARE_V1_FAMILY
     phrase_migration = bool(phrase_training and not parent_config.get('levare_phrase_codes', False))
@@ -1044,6 +1072,8 @@ def _train(args):
         options['landmark_actions'] = True
     if config.levare_parallel_sweeps:
         options['parallel_sweeps'] = True
+    if config.levare_author_context:
+        options['author_context'] = True
     if phrase_training:
         options.update(free_phrase_targets=True, validate_fixed_vocabulary=True, full_sources_only=True)
     train_options=dict(options)
@@ -1092,6 +1122,8 @@ def _train(args):
         parent_vocab_size = codec.vocab_size if codec is not None else None
         codec=dataset.codec
         validation_options={**options,"codec":codec,"limit_charts":0,"validate_fixed_vocabulary":True}
+        if family in LEVARE_FAMILIES:
+            validation_options['score_only'] = True
         if args.sequence_policy=='continuous_events_v1':
             validation_options.update(timing_recovery_policy='off', musical_context_policy='off',
                                       auxiliary_validation=args.future_configuration_policy != 'off')
@@ -1218,9 +1250,11 @@ def _train(args):
                 group_horizon = parent_contract.get('levare', {}).get('group_horizon')
                 if type(group_horizon) is not int or group_horizon < 1:
                     raise ValueError('Levare v2 配置组学习进度缺失，请用微调在新目录训练。')
-            contract['levare'].update(architecture=3, group_policy=(
-                'configuration_groups_v2' if config.levare_parallel_sweeps else 'configuration_groups_v1'),
+            from maichart.levare.groups import group_policy
+            contract['levare'].update(architecture=3, group_policy=group_policy(config.to_dict()),
                                       group_horizon=group_horizon)
+            if config.levare_local_norm:
+                contract['levare']['local_audio_normalization'] = 'layer_norm_v1'
             # A v1 upgrade starts with a randomly initialized reader. Give
             # only these new parameters a bounded warm start. A later v2
             # fine-tune uses the ordinary user LR for every parameter.
@@ -1228,9 +1262,15 @@ def _train(args):
                 contract['levare']['group_base_lr'] = min(.0002, 20 * args.lr)
             if args.resume and 'group_base_lr' in parent_contract['levare']:
                 contract['levare']['group_base_lr'] = parent_contract['levare']['group_base_lr']
+            # An earlier v2 already knows how to write. Only the newly
+            # introduced links need the same bounded first-upgrade schedule.
+            if author_migration and not group_migration and args.lr < .0002:
+                contract['levare']['author_base_lr'] = min(.0002, 20 * args.lr)
+            if args.resume and 'author_base_lr' in parent_contract['levare']:
+                contract['levare']['author_base_lr'] = parent_contract['levare']['author_base_lr']
         if config.levare_action_selection:
-            from maichart.levare.data import SELECTION_VERSION
-            contract['levare']['selection'] = SELECTION_VERSION
+            from maichart.levare.data import AUTHOR_SELECTION_VERSION, SELECTION_VERSION
+            contract['levare']['selection'] = AUTHOR_SELECTION_VERSION if config.levare_author_context else SELECTION_VERSION
             contract['levare']['section_execution'] = 'relative_profile_supported_draw_v1'
         if dataset.preference_identity is not None:
             contract['levare']['preference_identity'] = dataset.preference_identity
@@ -1284,6 +1324,13 @@ def _train(args):
         if parallel_migration and not group_migration:
             from maichart.levare.groups import expand_group_weights
             parent_state = expand_group_weights(parent_state, model)
+        if author_migration and not group_migration:
+            # Exact old weights for all inherited paths. The new connection
+            # starts at zero and is only enabled in a new full fine-tune.
+            from maichart.levare.groups import AUTHOR_MODULES
+            added = model.levare_group.state_dict()
+            parent_state = {**parent_state, **{'levare_group.' + k: value for k, value in added.items()
+                                              if k.split('.', 1)[0] in AUTHOR_MODULES}}
         if vocabulary_changed:
             parent_state = _extend_vocabulary_state(model, parent_state, parent_vocab_size)
         if group_migration or phrase_migration or selector_migration or grounding_migration or migration or onset_migration or structure_migration or curve_migration or music_migration or depth_migration or future_migration or spatial_migration or intent_migration or hand_migration:
@@ -1360,9 +1407,18 @@ def _train(args):
                 zero_initialization=not future_migration or args.future_configuration_policy in ('off',*AUDIO_WRITING_POLICIES))
         else:
             model.load_state_dict(parent_state,strict=True)
-    if family == LEVARE_V2_FAMILY and (not parent or group_migration):
+    if family == LEVARE_V2_FAMILY and (not parent or group_migration or author_migration):
         started = time.perf_counter()
-        events = model.levare_group.initialize_reader(dataset.reader_examples(), args.seed)
+        if config.levare_author_context:
+            examples, starts = dataset.reader_examples(with_starts=True)
+        else:
+            examples = dataset.reader_examples()
+        if not parent or group_migration:
+            events = model.levare_group.initialize_reader(examples, args.seed)
+        if config.levare_author_context:
+            events = model.levare_group.initialize_transitions(examples, args.seed, starts=starts)
+            del starts
+        del examples
         emit('runtime', stage='levare_group_reader_ready', events=events,
              seconds=time.perf_counter() - started, cache=dataset.audit['configuration_groups'])
     if phrase_migration:
@@ -1387,12 +1443,22 @@ def _train(args):
     if args.finetune_scope != 'all':
         parameter_audit['trainable_parameter_names'] = trainable_names
     group_lr = contract.get('levare', {}).get('group_base_lr')
+    author_lr = contract.get('levare', {}).get('author_base_lr')
     if group_lr is not None:
         backbone = [p for name, p in zip(trainable_names, trainable_parameters, strict=True)
                     if not name.startswith('levare_group.')]
         group_params = [p for p in model.levare_group.parameters() if p.requires_grad]
         optimizer_parameters = [dict(params=backbone), dict(params=group_params, base_lr=group_lr)]
         parameter_audit['levare_group_base_lr'] = group_lr
+    elif author_lr is not None:
+        from maichart.levare.groups import AUTHOR_MODULES
+        prefixes = tuple('levare_group.' + name + '.' for name in AUTHOR_MODULES)
+        existing, added = [], []
+        for name, param in zip(trainable_names, trainable_parameters, strict=True):
+            (added if name.startswith(prefixes) else existing).append(param)
+        optimizer_parameters = [dict(params=existing), dict(params=added, base_lr=author_lr)]
+        parameter_audit.update(levare_author_base_lr=author_lr,
+                               levare_author_parameters=sum(p.numel() for p in added))
     else:
         optimizer_parameters = trainable_parameters
     optimizer=torch.optim.AdamW(optimizer_parameters,lr=args.lr,weight_decay=.01)
@@ -1454,7 +1520,9 @@ def _train(args):
             extra['levare_losses'] = {name: sums[i] / counts[i] for i, name in enumerate(levare_names) if counts[i]}
             if family == LEVARE_V2_FAMILY:
                 extra['levare_group_updates'] = int(model.levare_group.updates)
-                extra['levare_group_lr'] = optimizer.param_groups[-1]['lr'] if train_groups else 0.
+                extra['levare_group_lr'] = optimizer.param_groups[1 if group_lr is not None else 0]['lr'] if train_groups else 0.
+                if author_lr is not None:
+                    extra['levare_author_lr'] = optimizer.param_groups[-1]['lr']
         return dict(**extra, token_weight_sum=running_mass, musical_relation_extra_mass=running_relation_mass,
                     musical_relation_extra_fraction=fraction)
     def flush_epoch():

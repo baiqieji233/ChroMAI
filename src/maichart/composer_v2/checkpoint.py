@@ -110,11 +110,15 @@ def _group_updates(family, model_fields, weights, errors):
         return 0
     from maichart.levare.groups import ConfigurationGroups
     parallel = model_fields.get('levare_parallel_sweeps', False)
+    author = model_fields.get('levare_author_context', False)
+    if type(author) is not bool or author and not (parallel and model_fields.get('levare_action_selection')):
+        errors.append('Levare v2 分段成稿记忆设置无效')
+        return 0
     if type(parallel) is not bool:
         errors.append('Levare v2 并行扫键设置无效')
         return 0
     with torch.device('meta'):
-        expected = ConfigurationGroups(width, parallel_sweeps=parallel).state_dict()
+        expected = ConfigurationGroups(width, parallel_sweeps=parallel, author_context=author).state_dict()
     if supplied.keys() != expected.keys() or any(
         not isinstance(supplied[k], torch.Tensor) or supplied[k].shape != v.shape
         for k, v in expected.items()
@@ -151,6 +155,13 @@ def inspect_payload(payload):
         errors.append('编排构思设置与模型或训练合同不一致')
     weights = payload.get('model_state_dict')
     group_updates = _group_updates(family, model_fields, weights if isinstance(weights, dict) else {}, errors)
+    local_norm = model_fields.get('levare_local_norm', False)
+    levare_contract = saved_training.get('levare')
+    if (type(local_norm) is not bool
+            or local_norm and (family != LEVARE_V2_FAMILY or not model_fields.get('levare_author_context'))
+            or isinstance(levare_contract, dict) and levare_contract.get('local_audio_normalization') != (
+                'layer_norm_v1' if local_norm else None)):
+        errors.append('局部音乐输出归一化与模型或训练合同不一致')
     phrase_writer = phrase_selector = False
     if isinstance(weights, dict) and family in LEVARE_FAMILIES:
         grounded = model_fields.get('levare_action_grounding', False)
@@ -320,10 +331,10 @@ def inspect_payload(payload):
         resume=all(isinstance(state.get(key),int) and state[key]>=0 for key in ("epoch","batch_cursor","optimizer_steps","update_attempts"))
         resume=resume and all(key in payload["rng_state"] for key in ("python","numpy","torch","cuda"))
         if family == LEVARE_V2_FAMILY:
+            from maichart.levare.groups import group_policy
             levare = saved_training.get('levare')
             resume = (resume and isinstance(levare, dict)
-                      and levare.get('group_policy') == ('configuration_groups_v2'
-                          if model_fields.get('levare_parallel_sweeps') else 'configuration_groups_v1')
+                      and levare.get('group_policy') == group_policy(model_fields)
                       and type(levare.get('group_horizon')) is int and levare['group_horizon'] > 0)
     return dict(schema=payload.get("schema"),family=payload.get("family"),model_family=payload.get("family"),
         valid=not errors,can_generate=not errors,can_init=not errors,can_train=not errors,can_resume=bool(resume),

@@ -165,10 +165,10 @@ class TaskState:
                 brief = {k: report[k] for k in fields if k in report}
                 for key, names in (('phrase_search', ('ranking_policy', 'rank_policy')),
                                    ('phrase_intent', ('status', 'requested', 'max_logit_shift', 'active_operations', 'learned_status', 'temperature', 'top_p')),
-                                   ('configuration_groups', ('enabled', 'events', 'observable', 'recognized', 'overlapping', 'changes', 'mean_confidence')),
+                                   ('configuration_groups', ('enabled', 'events', 'observable', 'recognized', 'overlapping', 'changes', 'mean_confidence', 'changed_after_timing')),
                                    ('strict_inner', ('mode', 'status', 'error', 'confirmed', 'uncertain')),
-                                   ('levare_review', ('status', 'accepted_transactions')),
-                                   ('music_gap_recovery', ('count',)),
+                                   ('levare_review', ('status', 'accepted_transactions', 'remaining_reported_hard')),
+                                   ('music_gap_recovery', ('policy', 'count')),
                                    ('rhythm_structure', ('context_refreshes', 'refreshes_with_reference', 'mean_reference_score'))):
                     if isinstance(report.get(key), dict):
                         brief[key] = {k: report[key][k] for k in names if k in report[key]}

@@ -35,6 +35,15 @@ def acoustic_sections(mel):
 PROFILE = ('events', 'sustained_heads', 'chords', 'sweep_starts', 'turns')
 
 
+def next_section_change(profile, sections, valid):
+    """Look ahead to the next acoustic section. No fixed number of beats."""
+    at = torch.arange(profile.size(1), device=profile.device)[None]
+    ends = F.pad((sections[:, 1:] != sections[:, :-1]) & valid[:, 1:], (0, 1))
+    following = torch.where(ends, at + 1, profile.size(1)).flip(1).cummin(1).values.flip(1)
+    source = torch.where(following < profile.size(1), following, at)
+    return profile.gather(1, source[..., None].expand_as(profile)) - profile
+
+
 def _section_means(values, widths, batch):
     """Integrate each channel over the actual acoustic section boundaries."""
     grid = batch['levare_music_seconds']

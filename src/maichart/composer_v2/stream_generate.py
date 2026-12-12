@@ -207,7 +207,8 @@ class EventSampler(WindowSampler):
         if hasattr(self.model,'hand_memory') or getattr(self.dataset, 'levare_stream', False):
             from .hand_timeline import Timeline
             cursor = self.cursor if getattr(self.dataset, 'levare_stream', False) else None
-            self._hand_timeline=Timeline(self.codec,self.song.clock,target_cursor=cursor)
+            self._hand_timeline=Timeline(self.codec,self.song.clock,target_cursor=cursor,
+                                         retain_occupation=getattr(self.dataset, 'author_context', False))
             self._hand_buffer=None
 
     def _without_reference(self,ref_end):
@@ -369,6 +370,13 @@ class EventSampler(WindowSampler):
             token=allowed[0]
             if tree is not None:
                 tree.forced(relative,token,retry_temperature,self._retry_condition)
+            # A verified single-token CUDA graph is substantially cheaper
+            # than sending two tokens through all eager decoder layers. Keep
+            # the same forced choice, tree mass and random-number stream.
+            runtime = getattr(getattr(self, 'model', None), '_decoder_runtime', None)
+            if (getattr(runtime, 'graph', None) is not None
+                    and len(self._query_ids) + 1 == len(self.prefix) + len(target)):
+                self._logits(target)
             # The next genuine choice processes the pending forced tokens in
             # one causal decode. No model probability or RNG draw is needed here.
             return token
@@ -536,6 +544,10 @@ class EventSampler(WindowSampler):
                 self._hand_buffer[0,retained_hand:len(ids)].copy_(torch.from_numpy(new_rows),non_blocking=True)
             query['hand_timeline']=self._hand_buffer[:,start:len(ids)]
             query['hand_timeline_start']=start
+            if start + 1 == len(ids) and layout_history is None:
+                # A new tuple is created when the time or an occupation
+                # changes. Share the read only inside the identical snapshot.
+                query['hand_snapshot'] = self._hand_timeline.states[-1].row
         if self._group_timeline is not None and layout_history is None:
             query['levare_group_step'] = self._group_timeline.read(target, len(self.prefix), start)
         else:
@@ -559,13 +571,16 @@ class EventSampler(WindowSampler):
             from .intensity import query_indices
             result.update({k:v[None].to(self.device) for k,v in query_indices(self.song,clocks[start:],self.dataset.intensity_policy).items()})
         boundary=max(start,len(self.prefix))
+        checked_start, checked_end = math.floor(self.cursor)-4, self.reference_refresh_beat
+        if getattr(self.dataset, 'author_context', False) and self.reference.get('checked_start') is not None:
+            checked_start, checked_end = self.reference['checked_start'], self.reference['checked_end']
         if self.dataset._evidence_v2():
             from .rhythm_structure import local_evidence
             pieces=[]
             if start<len(self.prefix):pieces.append(self.batch['reference_evidence'][:,start:len(self.prefix)])
             if boundary<len(clocks):
                 values=local_evidence(self.dataset._profile(self.song),clocks[boundary:],self.reference['shift'],
-                    start=math.floor(self.cursor)-4,end=self.reference_refresh_beat)
+                    start=checked_start,end=checked_end)
                 pieces.append(torch.as_tensor(values,device=self.device)[None])
             result['reference_evidence']=torch.cat(pieces,1)
         if self.dataset._paired_music():
@@ -574,7 +589,7 @@ class EventSampler(WindowSampler):
             if start<len(self.prefix):pieces.append(self.batch['paired_music_features'][:,start:len(self.prefix)])
             if boundary<len(clocks):
                 values=paired_music_features(self.dataset._profile(self.song),clocks[boundary:],self.reference['shift'],
-                    start=math.floor(self.cursor)-4,end=self.reference_refresh_beat)
+                    start=checked_start,end=checked_end)
                 pieces.append(torch.as_tensor(values,device=self.device)[None])
             result['paired_music_features']=torch.cat(pieces,1)
         if step_clock is not None:
@@ -966,6 +981,8 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     dataset=dataset_type.__new__(dataset_type)
     if getattr(config, 'levare_parallel_sweeps', False):
         dataset.parallel_sweeps = True
+    if getattr(config, 'levare_author_context', False):
+        dataset.author_context = True
     if levare:
         dataset.cache_dir = getattr(args, 'cache_dir', None)
     dataset.codec=codec;dataset.max_tokens=config.max_tokens;dataset.history_beats=config.history_beats
@@ -1046,9 +1063,12 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         sampler_options['action_generator']=torch.Generator(device=device).manual_seed(action_seed)
     omitted_history=frozenset()
     gap_recovery = None
-    if getattr(args,'recover_music_gaps',False):
+    repair_gaps = getattr(args,'recover_music_gaps',False)
+    check_ending = (getattr(config, 'levare_author_context', False) and getattr(args, 'levare_review', True)
+                    and getattr(getattr(model, 'intensity', None), 'enhanced', False))
+    if repair_gaps or check_ending:
         from .gap_recovery import MusicGapRecovery
-        gap_recovery = MusicGapRecovery(song)
+        gap_recovery = MusicGapRecovery(song, end_only=not repair_gaps)
 
     def make_sampler(history, *, trial_rng=None, extra_omissions=frozenset()):
         boundary=history[-1].beat-dataset.history_beats if history else Fraction(0)
@@ -1061,7 +1081,8 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         value=EventSampler(model,dataset,song,history,device,rng if trial_rng is None else trial_rng,args,**options)
         if gap_recovery is not None and gap_recovery.curve is None and getattr(getattr(model,'intensity',None),'enhanced',False):
             gap_recovery.set_curve(dataset.intensity_profile)
-        value.gap_recovery = gap_recovery
+        # Check actual end proposals, never the stop of a speculative phrase.
+        value.gap_recovery = gap_recovery if repair_gaps or trial_rng is None else None
         if event_rank_policy=='music_plan_v1' and (args.candidates>1 or getattr(args,'self_refine','off')!='off'
                                                  or enable_configuration_recovery):
             from .music_rank import prepare_song
@@ -1624,7 +1645,8 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     if report['cpu_runtime'] is not None:report['cpu_runtime']['actual_threads']=torch.get_num_threads()
     report['acceleration']=getattr(getattr(model,'_decoder_runtime',None),'report',None)
     if gap_recovery is not None:
-        report['music_gap_recovery'] = dict(policy='active_music_v1', count=len(gap_recovery.corrections),
+        report['music_gap_recovery'] = dict(policy='review_end_v1' if gap_recovery.end_only else 'active_music_v1',
+            count=len(gap_recovery.corrections),
             candidate_retries=gap_recovery.corrections)
     report['candidate_probability_audit']=dict(requested=bool(getattr(args,'record_candidate_probabilities',False)),
         status='recorded' if getattr(args,'record_candidate_probabilities',False) and phrase_count else

@@ -13,11 +13,13 @@ from maichart.composer_v2.motion_writing import contact, event_rows
 from maichart.composer_v2.stream_data import StreamDataset, _SELECT_REFERENCE
 from maichart.composer_v2.quality_data import stream_region_weight_fn
 from .sections import PROFILE, acoustic_sections
+from .author_context import STROKES
 
 
 EVIDENCE_VERSION = 'levare_audio_evidence_v2'
 SUPERVISION_VERSION = 'levare_action_teacher_v2'
 SELECTION_VERSION = 'levare_section_action_spans_v1'
+AUTHOR_SELECTION_VERSION = 'levare_section_action_spans_v4'
 MUSIC_DIM = 112
 RELATION_DIM = 8
 MAX_CHANGES = 32
@@ -215,6 +217,9 @@ def _writer_pair(item, song, codec, begin, end, rotation):
     times = song.clock.at_floats(beats)
     approved = _quality_curve(song, times) > 0
     keys = [contact(p.note_text)[1] for p in points]
+    motion_rows = item.get('levare_author')
+    if motion_rows is not None:
+        motion_rows = motion_rows.numpy()[:, -len(STROKES):]
     motions = {}
     for i in range(max(2, begin - first), len(points)):
         a, b, c = keys[i-2:i+1]
@@ -224,6 +229,15 @@ def _writer_pair(item, song, codec, begin, end, rotation):
         if step not in (1, 7):
             continue
         forward = (b - 1 + step) % 8 + 1
+        if motion_rows is not None:
+            n = first + i - begin + 1
+            # Only contrast a convincing sweep with a real turn. ABA could
+            # start an alternation. A playable staircase might be tapped.
+            # Do not turn either-reading examples into a hard preference
+            # for a sweep. They remain full examples of the written notes.
+            run = motion_rows[n if c == forward else n-1]
+            if not run[0] or run[4] <= .5 or run[5] > .5 or motion_rows[n, 1:4].any():
+                continue
         if c in (forward, a) and all(f'P:{pad}' in codec.ids for pad in (a, c, forward)):
             motions[np.float32(beats[i])] = (codec.ids[f'P:{c}'], codec.ids[f'P:{forward}'], codec.ids[f'P:{a}'])
     labels = item['labels'].numpy()
@@ -242,7 +256,7 @@ def _writer_pair(item, song, codec, begin, end, rotation):
     return choices[(rotation // 2) % len(choices)] if choices else None
 
 
-def teacher_plan(song, evidence, *, landmark_actions=False):
+def teacher_plan(song, evidence, *, landmark_actions=False, group_rows=None):
     """Sparse physical/contact transitions as weak, explicitly weighted demonstrations."""
     fields = {
         'levare_plan_positions': torch.empty(0, dtype=torch.long),
@@ -261,6 +275,8 @@ def teacher_plan(song, evidence, *, landmark_actions=False):
         fields['levare_sustain_logtime'] = torch.full((len(stamps), 2), -1.)
         fields['levare_section_target'] = torch.zeros((len(stamps), len(PROFILE)))
         fields['levare_section_observed'] = torch.zeros(len(stamps), dtype=torch.bool)
+        if group_rows is not None:
+            fields['levare_sweep_support'] = torch.zeros(len(stamps))
     if getattr(song, 'learning_role', 'full') == 'mechanics' or not song.points:
         return fields
     seconds = song.clock.at_floats([float(point.beat) for point in song.points])
@@ -291,6 +307,40 @@ def teacher_plan(song, evidence, *, landmark_actions=False):
                   & np.roll(approved > 0, 1))
     neighbours[0] = False
     sweeping = neighbours & np.roll(neighbours, 1) & (steps == np.roll(steps, 1))
+    sweep_weight = np.ones(len(seconds), dtype=np.float32)
+    alternate = np.zeros(len(seconds), dtype=bool)
+    if group_rows is not None:
+        # Movement and chord evidence can coexist. Use the same transactions
+        # as the local reader, without borrowing a masked neighbour's label.
+        from .group_data import PARALLEL_INDEX as movement_fields
+        for column, key in ((7, 'same_key'), (8, 'return_in_two'),
+                            (9, 'ring_continuation'), (10, 'turn_back')):
+            observed[:, column] = group_rows[:, movement_fields[key]] * valid[:, column]
+        approved3 = np.zeros(len(seconds), dtype=bool)
+        approved3[2:] = (approved[:-2] > 0) & (approved[1:-1] > 0) & (approved[2:] > 0)
+        parallel = group_rows[:, [movement_fields[k] for k in ('paired_sweep','counter_sweep','anchored_sweep')]]
+        paired = parallel.any(1) & approved3
+        turning = group_rows[:, movement_fields['paired_turn']].astype(bool) & approved3
+        sweeping |= paired
+        valid[paired, 9] = observed[paired, 9] = 1.
+        valid[turning, 10] = observed[turning, 10] = 1.
+        stroke = group_rows[:, -len(STROKES):].astype(np.float32)
+        # A geometry can support both readings. The ordinary event targets
+        # remain full strength. Only the interpretation is uncertain.
+        sweep_weight = np.maximum(0., stroke[:, 4] - stroke[:, 5])
+        confirmed = stroke[:, 1:4].any(1) & approved3
+        confirmed[:3] = False
+        confirmed[3:] &= approved[:-3] > 0
+        alternate |= confirmed
+        alternate[:-1] |= confirmed[1:]  # first ABA inside a confirmed ABAB
+        observed[alternate, 10] = 0.
+        if landmark_actions:
+            onset = np.flatnonzero(sweeping & ~np.roll(sweeping, 1))
+            # A staircase with two plausible readings is a weak example for
+            # occurrence, not a required SWEEP demonstration. A slow sequence
+            # still teaches the original chord positions at full strength.
+            likelihood = .5 + .5 * (stroke[onset, 4] - stroke[onset, 5])
+            np.maximum.at(fields['levare_sweep_support'].numpy(), nearest_candidates[onset-2], likelihood)
     if landmark_actions:
         ids = evidence['levare_music_section'].numpy()
         starts = candidates[np.r_[True, np.diff(ids) != 0]]
@@ -308,8 +358,8 @@ def teacher_plan(song, evidence, *, landmark_actions=False):
         counts = np.zeros((len(starts), len(PROFILE)))
         linked = np.diff(seconds, prepend=seconds[0]) <= LINK_SECONDS
         turn = observed[:, 10].astype(bool) & valid[:, 10].astype(bool) & linked & np.roll(linked, 1)
-        sweep_start = np.zeros(len(seconds), dtype=bool)
-        sweep_start[:-2] = (sweeping & ~np.roll(sweeping, 1))[2:]
+        sweep_start = np.zeros(len(seconds), dtype=np.float32)
+        sweep_start[:-2] = (sweeping & ~np.roll(sweeping, 1))[2:] * sweep_weight[2:]
         events = np.column_stack((np.ones(len(seconds)), np.maximum(observed[:, 1], observed[:, 2]),
                                   observed[:, 5], sweep_start, turn))
         np.add.at(counts, sections_at(seconds), events * (approved > 0)[:, None])
@@ -329,7 +379,8 @@ def teacher_plan(song, evidence, *, landmark_actions=False):
             propose(second, INDEPENDENCE, ESTABLISH, relation, approved[index] * .7)
         linked = index >= 2 and np.max(np.diff(seconds[index - 2:index + 1])) <= LINK_SECONDS
         if sweeping[index] and not sweeping[index - 1]:
-            propose(seconds[index - 2], MOVEMENT, ESTABLISH, relation, min(approved[index - 2:index + 1]) * .5)
+            propose(seconds[index - 2], MOVEMENT, ESTABLISH, relation,
+                    min(approved[index - 2:index + 1]) * .5 * sweep_weight[index])
         if linked and row[10] and valid[index, 10]:
             propose(second, MOVEMENT, CHANGE, relation, min(approved[index - 2:index + 1]) * .5)
         candidate = nearest_candidates[index]
@@ -367,6 +418,12 @@ def teacher_plan(song, evidence, *, landmark_actions=False):
         dense = fields['levare_action_evidence'].numpy()
         for position, _, _, _, _, weight, action in proposals:
             dense[position, action - 1] = max(dense[position, action - 1], weight)
+        if group_rows is not None:
+            # The sparse writer can only demonstrate one role at a time, but
+            # coexisting heads must not be negatives for the acoustic reader.
+            for action, present in ((HOLD, observed[:, 1]), (SLIDE, observed[:, 2]),
+                                    (TOUCH, observed[:, 3:5].max(1)), (CHORD, observed[:, 5])):
+                np.maximum.at(dense[:, action - 1], nearest_candidates, .7 * approved * present)
     ordered = _select_changes(proposals, MAX_CHANGES)
     positions, objects, ops, relations, stamps, weights, actions = zip(*ordered)
     return {**fields,
@@ -404,7 +461,9 @@ class LevareDataset(StreamDataset):
         commit = min(stop, Fraction(str(float(grid[first]))))
         return stop, commit
 
-    def __init__(self, *args, preference_file=None, landmark_actions=False, free_phrase_targets=False, **kwargs):
+    def __init__(self, *args, preference_file=None, landmark_actions=False, free_phrase_targets=False,
+                 score_only=False, **kwargs):
+        self.score_only = score_only and not free_phrase_targets
         self.landmark_actions = landmark_actions
         self.free_phrase_targets = free_phrase_targets
         for policy in ('intent_policy', 'timing_recovery_policy', 'musical_context_policy'):
@@ -469,11 +528,25 @@ class LevareDataset(StreamDataset):
             self._evidence_cache.popitem(last=False)
         return self._evidence_cache[key]
 
-    def repeat_reference(self, song, points, cursor, boundary, prefix_end):
+    def repeat_reference(self, song, points, cursor, boundary, prefix_end, *, with_alignment=False):
         """Retrieve previously written events around an acoustic correspondence."""
         evidence = self.stream_music(song)
         seconds = evidence['levare_music_seconds'].numpy()
-        query = int(_nearest(seconds, np.asarray(song.clock.at(cursor))))
+        at = song.clock.at(cursor)
+        query = int(_nearest(seconds, np.asarray(at)))
+        if with_alignment:
+            # A nearby landmark may be behind the pen. Try the next audible
+            # change rather than recycling a response that has already ended.
+            upcoming = int(np.searchsorted(seconds, at, side='right'))
+            for candidate in dict.fromkeys((query, upcoming)):
+                if candidate < len(seconds):
+                    match = self._reference_at(song, points, boundary, prefix_end, evidence, candidate, True)
+                    if match and match[1][3] > float(cursor):
+                        return match
+            return ()
+        return self._reference_at(song, points, boundary, prefix_end, evidence, query, False)
+
+    def _reference_at(self, song, points, boundary, prefix_end, evidence, query, with_alignment):
         anchor = int(evidence['levare_music_repeat'][query])
         if anchor >= query or float(evidence['levare_music_repeat_score'][query]) < .82:
             return ()
@@ -521,7 +594,21 @@ class LevareDataset(StreamDataset):
                 break
             selected.append(index)
             budget -= length
-        return [points[index] for index in sorted(selected)]
+        if not selected:
+            return ()
+        reference = [points[index] for index in sorted(selected)]
+        if not with_alignment:
+            return reference
+        # Keep the original event timestamps in [REF]. Only the audio query
+        # is translated, only over the part that actually fit in the prefix.
+        shift = float(beats[query]) - float(beats[anchor])
+        score = float(evidence['levare_music_repeat_score'][query])
+        lo, hi = min(selected), max(selected)
+        if lo > left:
+            left_edge = max(left_edge, .5 * float(authored[lo-1] + authored[lo]))
+        if hi + 1 < right:
+            right_edge = min(right_edge, .5 * float(authored[hi] + authored[hi+1]))
+        return reference, (shift, score, float(left_edge) + shift, float(right_edge) + shift)
 
     @staticmethod
     def local_frames(song, anchors):
@@ -623,6 +710,10 @@ class LevareDataset(StreamDataset):
 
     def __getitem__(self, index):
         output = super().__getitem__(index)
+        if self.score_only:
+            # Validation consumes the normal writer and observed group labels.
+            # It never runs the teacher, infill exercise or preference pairs.
+            return output
         output['levare_edit_example'] = (index + self.training_epoch) % 8 == 0
         output['levare_draft_token_ids'] = self.codec.tgt_id, self.codec.at_id
         song_index, begin = self.windows[index]
@@ -635,14 +726,22 @@ class LevareDataset(StreamDataset):
             song = self.songs[song_index]
             identity = (EVIDENCE_VERSION, song.chart_sha256, song.difficulty, song.audio.identity,
                         song.quality, song.learning_role) if song.chart_sha256 else None
+            authored = getattr(self, 'author_context', False)
+            if authored and identity is not None:
+                identity += (self.group_schema, tuple(song.clock.beats), tuple(song.clock.bpms),
+                             float(song.clock.seconds[0]))
             def build():
-                return {k: v.numpy() for k, v in teacher_plan(song, output, landmark_actions=self.landmark_actions).items()}
+                plan = teacher_plan(song, output, landmark_actions=self.landmark_actions,
+                                    group_rows=self._facts(song) if authored else None)
+                return {k: v.numpy() for k, v in plan.items()}
             def valid(data):
                 idx = data['levare_plan_positions']
                 if self.landmark_actions:
                     n = len(output['levare_music'])
                     dense = data['levare_action_evidence']
                     if (dense.shape != (n, len(ACTION_ROLES)) or not np.isfinite(dense).all() or (dense < 0).any()
+                            or (authored and (data['levare_sweep_support'].shape != (n,)
+                                or not np.isfinite(data['levare_sweep_support']).all()))
                             or data['levare_action_observed'].shape != (n,) or data['levare_action_observed'].dtype != np.bool_
                             or data['levare_section_target'].shape != (n, len(PROFILE)) or
                             not np.isfinite(data['levare_section_target']).all() or data['levare_section_observed'].shape != (n,)
@@ -655,7 +754,9 @@ class LevareDataset(StreamDataset):
                                 ('objects', 'ops', 'actions', 'seconds', 'weights', 'mask'))
                         and np.all((data['levare_plan_actions'] >= SWEEP) & (data['levare_plan_actions'] <= CHORD)))
             version = SELECTION_VERSION if self.landmark_actions else SUPERVISION_VERSION
-            values = read_or_build(self.cache_dir, version, identity, build, valid)
+            if authored:
+                version = AUTHOR_SELECTION_VERSION
+            values = read_or_build(self.cache_dir, version, identity, build, valid, compress=authored)
             self._teacher_cache[song_index] = {k: torch.from_numpy(v) for k, v in values.items()}
         self._teacher_cache.move_to_end(song_index)
         if len(self._teacher_cache) > 32:
@@ -691,6 +792,7 @@ def collate_evidence(items, output):
         target_id, onset_id = items[0]['levare_draft_token_ids']
         ids = output['input_ids'].numpy()
         after_target = np.logical_or.accumulate(ids == target_id, axis=1)
+        output['levare_draft_start'] = int(after_target.argmax(1).min())
         output['levare_draft_events'] = int(np.count_nonzero(after_target & (ids == onset_id), axis=1).max())
     if items[0].get('levare_pair_exercise'):
         output['levare_writer_pairs'] = [(i, *it['levare_writer_pair']) for i, it in enumerate(items)

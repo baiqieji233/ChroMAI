@@ -4,9 +4,11 @@ from torch import nn
 from torch.nn import functional as F
 
 from .group_data import (WIDTH, HISTORY, INDEX, SHAPE, DYNAMICS, RELATIONS, INTERACTIONS,
-                         PARALLEL_INDEX, PARALLEL_WIDTH, PARALLEL_RELATIONS, PARALLEL_MOTION)
+                         PARALLEL_INDEX, PARALLEL_WIDTH, PARALLEL_RELATIONS, PARALLEL_MOTION, STARTS)
 from .phrase_codes import nucleus
-from maichart.composer_v2.motion_writing import PATHS
+from .author_context import WIDTH as AUTHOR_WIDTH, PATTERNS, STROKES, LIVE, COUNTS
+from .sections import PROFILE
+from maichart.composer_v2.motion_writing import PATHS, SHAPES as ROUTE_SYMBOLS
 
 LATENT = 32
 TRACKS = 4
@@ -14,6 +16,53 @@ CHOICES = 3
 KINDS = ('tap', 'hold', 'slide', 'touch', 'touch_hold')
 SHAPES = tuple('slide_' + shape for shape in PATHS)
 ACTION_WIDTH = 8 + len(KINDS) + len(SHAPES)
+WRITER_WIDTH = 8 + 2 * len(KINDS) + len(ROUTE_SYMBOLS)
+AUTHOR_MODULES = ('author', 'pair_action', 'pair_motion', 'pair_read', 'masked_transition',
+                  'arrival', 'motion_hint', 'stroke_response', 'write_action', 'start_hint', 'start_response',
+                  'start_prior', 'start_clock')
+START_HISTORY = ('same_key', 'turn_back', 'ring_continuation', 'seconds_gap', 'gap_change',
+                 'chord', 'tap', 'hold', 'slide', 'touch', 'waiting', 'holding', 'tracing',
+                 'release', 'overlap', 'distance', 'skip_distance', 'same_start', 'valid')
+
+
+def writer_columns(codec, components):
+    """Map an actual decision to its own residual. The last column is zero.
+
+    Saying a Tap occurs somewhere in a chord does not tell us its first
+    note, or whether to add a second one. Route symbols remain distinct,
+    including < vs >, and can only be suggested at a grammar predecessor.
+    """
+    next_shape = set()
+    for pattern in codec.templates:
+        for left, right in zip(pattern, pattern[1:]):
+            if right.startswith('S:') and right[2:] in ROUTE_SYMBOLS:
+                next_shape.add((left, right))
+    kinds = {'N:' + name: 8+i for i, name in enumerate(KINDS)}
+    paths = {'S:' + name: 8+2*len(KINDS)+i for i, name in enumerate(ROUTE_SYMBOLS)}
+    def address(previous, token):
+        if previous == 'N:tap' and token.startswith('P:'):
+            return int(token[2:]) - 1
+        if token in kinds:
+            if previous.startswith('F:'):
+                return kinds[token]
+            if previous == '[END_NOTE]':
+                return kinds[token] + len(KINDS)
+        if token in paths:
+            if previous.startswith('P:') and previous[2:].isdigit():
+                previous = '<button>'
+            elif previous == '[END_DURATION]':
+                previous = '<duration>'
+            if (previous, token) in next_shape:
+                return paths[token]
+        return WRITER_WIDTH
+    return torch.tensor([[address(previous, codec.tokens[index]) for index in components]
+                         for previous in codec.tokens], dtype=torch.long)
+
+
+def group_policy(config):
+    if config.get('levare_author_context'):
+        return 'configuration_groups_v3'
+    return 'configuration_groups_v2' if config.get('levare_parallel_sweeps') else 'configuration_groups_v1'
 
 
 def expand_group_weights(state, model):
@@ -62,6 +111,25 @@ def _average(value, weight):
     return (value * weight).sum() / weight.sum().clamp_min(1.e-6)
 
 
+def start_ranks(predictions, starts, weights):
+    """Within-slice rank of each real opening among non-openings of its kind.
+
+    Each opening gets one vote. Ties get half, unknowns and rows without a
+    contrast get none. Sorting avoids a quadratic table of position pairs.
+    """
+    known = weights[..., None] > 0
+    positive = (starts > 0) & known
+    negative = starts.eq(0) & known
+    choices = predictions.transpose(-1, -2).contiguous().float()
+    other = choices.masked_fill(~negative.transpose(1, 2), torch.inf).sort(-1).values
+    left = torch.searchsorted(other, choices)
+    right = torch.searchsorted(other, choices, right=True)
+    counts = negative.sum(1)
+    vote = positive.transpose(1, 2) & counts[..., None].gt(0)
+    ranks = (.5 * (left + right) / counts[..., None].clamp_min(1)) * vote
+    return torch.cat((ranks.sum((1, 3)), vote.sum((0, 2))[None]), 0)
+
+
 class ConfigurationGroups(nn.Module):
     """Simultaneous movement tracks and mutually exclusive continuations.
 
@@ -69,11 +137,12 @@ class ConfigurationGroups(nn.Module):
     future groups but its codes are used only in explicitly scheduled exercises.
     """
 
-    def __init__(self, width, *, parallel_sweeps=False):
+    def __init__(self, width, *, parallel_sweeps=False, author_context=False):
         super().__init__()
         self.register_buffer('updates', torch.zeros((), dtype=torch.long))
         self.progress = 0.
         self.parallel_sweeps = parallel_sweeps
+        self.author_context = author_context
         self.relations = (*RELATIONS, *PARALLEL_RELATIONS) if parallel_sweeps else RELATIONS
         self.shapes = (*SHAPE, *PARALLEL_MOTION) if parallel_sweeps else SHAPE
         self.encoder = nn.Sequential(nn.Linear(PARALLEL_WIDTH if parallel_sweeps else WIDTH, 96),
@@ -96,6 +165,46 @@ class ConfigurationGroups(nn.Module):
         self.action = nn.Linear(LATENT, ACTION_WIDTH)
         self.write = nn.Linear(96 + LATENT, width, bias=False)
         nn.init.zeros_(self.write.weight)
+        if author_context:
+            # Adding optional probes must not change the inherited RNG stream.
+            with torch.random.fork_rng(devices=[]):
+                self.author = nn.Linear(AUTHOR_WIDTH + LATENT + 2 * len(PROFILE) + len(STARTS), 96, bias=False)
+                # Four separations, with no hand identities or named codes.
+                self.pair_action = nn.Linear(LATENT, 4 * 8, bias=False)
+                self.pair_motion = nn.Sequential(nn.Linear(29, LATENT, bias=False), nn.GELU())
+                self.pair_read = nn.Linear(LATENT, len(PARALLEL_RELATIONS))
+                self.masked_transition = nn.Sequential(nn.Linear(4 * (LATENT + 34), 96), nn.GELU(),
+                    nn.Linear(96, len(RELATIONS) + len(PATTERNS)))
+                self.arrival = nn.Linear(96 + LATENT + 5 + len(STARTS), CHOICES + 1, bias=False)
+                self.motion_hint = nn.Linear(len(STROKES), LATENT, bias=False)
+                self.stroke_response = nn.Linear(LATENT, len(STROKES)+2)
+                # The balanced multi-label recognition scores are not token
+                # probabilities. Learn a separate, initially neutral correction
+                # exclusively from the loss on actual writing decisions.
+                self.write_action = nn.Linear(LATENT, WRITER_WIDTH, bias=False)
+                self.start_hint = nn.Linear(len(STARTS), LATENT, bias=False)
+                self.start_response = nn.Linear(LATENT, len(STARTS), bias=False)
+                self.start_prior = nn.Linear(len(START_HISTORY) + len(STROKES) + 10, len(STARTS))
+                self.start_clock = nn.Linear(9, len(STARTS), bias=False)
+            self.register_buffer('prior_ids', torch.tensor([PARALLEL_INDEX[k] for k in START_HISTORY]),
+                                 persistent=False)
+            nn.init.zeros_(self.start_response.weight)
+            nn.init.zeros_(self.start_prior.weight)
+            nn.init.constant_(self.start_prior.bias, -1.5)
+            nn.init.zeros_(self.start_clock.weight)
+            nn.init.zeros_(self.write_action.weight)
+            nn.init.zeros_(self.author.weight)
+            nn.init.zeros_(self.pair_action.weight)
+            nn.init.zeros_(self.masked_transition[-1].weight)
+            nn.init.zeros_(self.masked_transition[-1].bias)
+            nn.init.zeros_(self.arrival.weight)
+            self.register_buffer('witness_ids', torch.tensor([
+                INDEX['tap'], INDEX['clockwise'], INDEX['counterclockwise'], INDEX['distance'],
+                INDEX['skip_distance'], INDEX['seconds_gap'], INDEX['gap_change'], INDEX['beat_gap'],
+                PARALLEL_INDEX['valid'], PARALLEL_INDEX['pair_step_low'],
+                PARALLEL_INDEX['pair_step_high']]), persistent=False)
+            self.register_buffer('step_axis', torch.arange(5), persistent=False)
+            self.register_buffer('trace_axis', torch.arange(25), persistent=False)
         indices = PARALLEL_INDEX if parallel_sweeps else INDEX
         entry_fields = ('tap', 'chord', 'holding', 'tracing', 'waiting',
                         'clockwise', 'counterclockwise', 'distance', 'seconds_gap')
@@ -129,6 +238,8 @@ class ConfigurationGroups(nn.Module):
         import copy
         if examples is None or len(examples) < 16:
             return 0
+        if self.author_context:
+            examples = examples[..., :PARALLEL_WIDTH]
         reader = copy.deepcopy(self).cpu()
         prefixes, examples = examples[:, :-1], examples[:, -1].contiguous()
         rng = torch.Generator().manual_seed(int(seed))
@@ -160,6 +271,84 @@ class ConfigurationGroups(nn.Module):
             raise ValueError('配置组读谱初始化出现非有限损失')
         reader._initialize_choices(prefixes, examples, rng)
         self.load_state_dict(reader.state_dict())
+        return len(examples)
+
+    def _start_features(self, previous, authored):
+        # Neither the absolute number of a pad nor the song/section identity
+        # is needed to learn when a fresh motion can begin.
+        live = 3 * len(COUNTS)
+        phase = previous[..., INDEX['beat_phase']:INDEX['beat_phase']+1] * (2 * torch.pi)
+        return torch.cat((previous.index_select(-1, self.prior_ids), authored[..., -len(STROKES):],
+                          authored[..., live:live+6], authored[..., live+len(LIVE):live+len(LIVE)+2],
+                          phase.sin(), phase.cos()), -1)
+
+    @staticmethod
+    def _start_timing(phase, known):
+        angle = phase * (2 * torch.pi)
+        return torch.cat((known, angle.cos(), angle.sin(), (2*angle).cos(), (2*angle).sin()), -1)
+
+    def _initialize_starts(self, examples, starts, rng):
+        # Only the approved real examples are used here, never the artificial
+        # geometry exercise. No recorded hand, target pad or future gap.
+        prev, here = examples[:, -2], examples[:, -1]
+        history = self._start_features(prev, prev[:, PARALLEL_WIDTH:])
+        stamp = self._start_timing(here[:, INDEX['beat_phase']:INDEX['beat_phase']+1],
+            here[:, [INDEX[k] for k in ('seconds_gap','tempo','holding','waiting','tracing')]])
+        parameters = [*self.start_prior.parameters(), *self.start_clock.parameters()]
+        optimizer = torch.optim.AdamW(parameters, lr=.025, weight_decay=.15)
+        for _ in range(144):
+            row = torch.randint(len(starts), (min(len(starts), 512),), generator=rng)
+            goal = starts[row].clamp_min(0).float()
+            known = (starts[row] >= 0) * (1. + 4. * goal)
+            before = self.start_prior(history[row])
+            after = before + self.start_clock(stamp[row])
+            loss = .5 * sum(F.binary_cross_entropy_with_logits(x, goal, weight=known)
+                            for x in (before, after))
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+        if not torch.isfinite(loss):
+            raise ValueError('配置起手初始化出现非有限损失')
+
+    def initialize_transitions(self, examples, seed, *, starts=None):
+        """Fit only the new hidden-label check, including on old v2 upgrades.
+
+        The deployed movement reader, planner and writer keep their parameters.
+        Reuse the same small approved sample, before any optimization step.
+        """
+        if examples is None or len(examples) < 16:
+            return 0
+        import copy
+        from .group_data import contact_exercises
+        reader = copy.deepcopy(self).cpu()
+        with torch.no_grad():
+            sample = torch.cat((examples[:, -4:], contact_exercises()))
+            rows = sample[..., :PARALLEL_WIDTH]
+            inputs, base, traces = reader._masked_inputs(rows, last_only=True)
+            stroke = sample[:, -1, -len(STROKES):]
+            labels = torch.cat((rows[:, -1].index_select(-1, reader.relation_ids), stroke[:, :len(PATTERNS)]), -1)
+            count = labels.sum(0)
+            positive = ((len(labels)-count) / count.clamp_min(1.)).pow(.25).clamp(1., 8.)
+        rng = torch.Generator().manual_seed(int(seed))
+        names = ('masked_transition', 'pair_motion', 'pair_read')
+        parameters = [p for name in names for p in reader.get_submodule(name).parameters()]
+        optimizer = torch.optim.AdamW(parameters, lr=.004)
+        for _ in range(512):
+            indices = torch.randint(len(rows), (min(len(rows), 512),), generator=rng)
+            score = reader._transition_scores(inputs[indices], base[indices], traces[indices])
+            target = labels[indices]
+            cost = F.binary_cross_entropy_with_logits(score, target, pos_weight=positive)
+            cost = cost + .25 * reader._shape_competition(score, target).mean()
+            optimizer.zero_grad(set_to_none=True)
+            cost.backward()
+            optimizer.step()
+        if not torch.isfinite(cost):
+            raise ValueError('配置关系辨认初始化出现非有限损失')
+        if starts is not None:
+            reader._initialize_starts(examples, starts, rng)
+            names += ('start_prior', 'start_clock')
+        for name in names:
+            self.get_submodule(name).load_state_dict(reader.get_submodule(name).state_dict())
         return len(examples)
 
     def _initialize_choices(self, prefixes, examples, rng):
@@ -211,16 +400,42 @@ class ConfigurationGroups(nn.Module):
         types = F.binary_cross_entropy_with_logits(logits[..., 8:], labels, reduction='none')
         return movement * known + (types * (1. + labels * 4.)).mean(-1)
 
+    def _pair_logits(self, code, previous):
+        """Rotate the unordered response back into the original pad frame.
+
+        Choose the start of the shorter arc as origin. Opposite pads admit
+        both origins, so neither spelling nor a 180 degree rotation can give
+        one hand priority. Leave the final choice to the normal writer.
+        """
+        pads = previous[..., INDEX['pad_1']:INDEX['pad_8']+1]
+        lo = pads.argmax(-1)
+        hi = 7 - pads.flip(-1).argmax(-1)
+        gap = hi - lo
+        start = torch.where(gap > 4, hi, lo)
+        separation = (4 - (gap - 4).abs()).clamp(1, 4)
+        relative = (torch.arange(8, device=pads.device) - start[..., None]).remainder(8)
+        index = (separation[..., None] - 1) * 8 + relative
+        logits = self.pair_action(code).float().gather(-1, index)
+        return torch.where(gap[..., None] == 4, .5 * (logits + logits.roll(4, -1)), logits)
+
     def _action_delta(self, code, facts):
         # Map relative steps into the actual pad frame only after a single Tap.
         # Centering against an empty code removes learned frequency biases.
-        moves = F.linear(code, self.action.weight).float()
+        moves = (self.write_action(code) if self.author_context else F.linear(code, self.action.weight)).float()
         prior = facts[:, HISTORY-1:]
         pads = prior[..., INDEX['pad_1']:INDEX['pad_8']+1]
         start = pads.argmax(-1, keepdim=True)
         offsets = (torch.arange(8, device=code.device) - start).remainder(8)
         valid = (pads.sum(-1) == 1) & prior[..., INDEX['tap']].bool() & ~prior[..., INDEX['chord']].bool()
         rim = moves[..., :8].gather(-1, offsets) * valid[..., None]
+        if self.author_context:
+            double = ((pads.sum(-1) == 2) & prior[..., INDEX['tap']].bool() &
+                      (prior[..., INDEX['hold']:INDEX['chord']].amax(-1) == 0))
+            pair = self._pair_logits(code, prior)
+            rim = rim + (pair - pair.mean(-1, keepdim=True)) * double[..., None]
+            # Both new write paths start at zero. The old warmup scaled a
+            # pretrained classifier; applying it here would block step one.
+            return F.pad(.65 * torch.cat((rim, moves[..., 8:]), -1).tanh(), (0, 1))
         influence = self.updates.float().clamp(max=64) / 64
         return .65 * influence * torch.cat((rim, moves[..., 8:]), -1).tanh()
 
@@ -237,14 +452,100 @@ class ConfigurationGroups(nn.Module):
         tracks = (weight.to(history.dtype) @ history) / weight.sum(-1, keepdim=True).clamp_min(1)
         return embedded, tracks.flatten(2), active, close
 
-    def masked_recognition(self, facts, valid=None, *, breakdown=False):
+    def _pair_traces(self, facts):
+        # Two successive signed displacements on each physical line. Pool
+        # AFTER linking each line, so reversing, converging and spreading
+        # cannot alias. Nothing here depends on chord order or absolute hand.
+        first = PARALLEL_INDEX['pair_step_low']
+        current = facts[..., first:first+2] * 2 + 2
+        prior = F.pad(current[..., :-1, :], (0, 0, 1, 0), value=2.)
+        code = prior * 5 + current
+        pooled = code[..., None].eq(self.trace_axis).float().sum(-2)
+        active = current.ne(2).any(-1, keepdim=True) & prior.ne(2).any(-1, keepdim=True)
+        # The rate of change of the gap between the two pads distinguishes
+        # moving together from approaching/receding. This quantity survives
+        # both rotation and swapping the two histories.
+        relative = torch.stack(((current[..., 0]-current[..., 1]).abs(),
+                                (prior[..., 0]-prior[..., 1]).abs(),
+                                (current-prior).abs().sum(-1), facts[..., INDEX['gap_change']] * 4), -1)
+        return torch.cat((pooled, relative), -1) * active
+
+    def _masked_inputs(self, facts, *, last_only=False):
+        masked = facts.index_fill(-1, self.relation_ids, 0.)
+        embedded = self.encoder(masked)
+        raw = masked.index_select(-1, self.witness_ids)
+        count = masked[..., INDEX['pad_1']:INDEX['pad_8']+1].sum(-1, keepdim=True)
+        # Relative geometry survives chart rotation. Neither a pad number
+        # nor a song's average density should identify a named movement.
+        # Keep one button of displacement visible even if the older encoder
+        # has large activations. No song-level statistics enter these units.
+        geometry = torch.cat((raw[..., :3], raw[..., 3:5]*4, raw[..., 5:9],
+                              raw[..., 9:]*3, count, raw[..., -2:].abs()*3), -1)
+        # Button displacements are discrete. A single unit of pitch is not
+        # half a skip or halfway between a repeated button and a two-pad jump.
+        steps = torch.cat((raw[..., 3:5] * 4, raw[..., -2:] * 2 + 2), -1)
+        discrete = steps[..., None].eq(self.step_axis).flatten(-2)
+        frames = torch.cat((.125 * F.layer_norm(embedded, (LATENT,)), geometry, discrete), -1)
+        if last_only:
+            frames, embedded = frames.flatten(-2), embedded[..., -1, :]
+        else:
+            frames = F.pad(frames, (0, 0, 3, 0)).unfold(-2, 4, 1).transpose(-1,-2).flatten(-2)
+        scores = self.recognize(embedded).index_select(-1, self.relation_outputs)
+        traces = self._pair_traces(masked)
+        return (frames, F.pad(scores[..., :len(RELATIONS)], (0, len(PATTERNS))),
+                traces[..., -1, :] if last_only else traces)
+
+    def _transition_scores(self, frames, base, traces):
+        read = base + self.masked_transition(frames)
+        pairs = self.pair_read(self.pair_motion(traces))
+        return torch.cat((read[..., :len(RELATIONS)], pairs, read[..., len(RELATIONS):]), -1)
+
+    @property
+    def review_relations(self):
+        return (*self.relations, *PATTERNS) if self.author_context else self.relations
+
+    def _masked_scores(self, facts):
+        if not self.author_context:
+            masked = facts.index_fill(-1, self.relation_ids, 0.)
+            return self.recognize(self.encoder(masked)).index_select(-1, self.relation_outputs)
+        return self._transition_scores(*self._masked_inputs(facts))
+
+    def _shape_competition(self, scores, labels):
+        # Only geometric subtypes of one frame compete. A moving chord can
+        # still be a chord, and sweeping and tapping are never forced apart.
+        def group(logits, target):
+            scores = F.pad(logits.float(), (1, 0))
+            chosen = (logits * target).sum(-1)
+            return scores.logsumexp(-1) - chosen
+        pair = slice(len(RELATIONS), len(self.relations))
+        return group(scores[..., pair], labels[..., pair]) + group(scores[..., -3:], labels[..., -3:])
+
+    @staticmethod
+    def _subtype_odds(logits):
+        # Train and report a mutually exclusive subtype against all others,
+        # including the null option. Do not pick a subtype if none is clear.
+        matrix = logits[..., None, :].expand(*logits.shape, logits.size(-1))
+        other = matrix.masked_fill(torch.eye(logits.size(-1), dtype=torch.bool, device=logits.device), -torch.inf)
+        return logits - F.pad(other, (1, 0)).logsumexp(-1)
+
+    def masked_recognition(self, facts, valid=None, *, breakdown=False, history=None, multilabel=False, strokes=None):
         """Check a completed movement without feeding its answer bits back in."""
         labels = facts.index_select(-1, self.relation_ids).gt(.5)
-        eligible = labels.any(-1) & facts[..., -1].bool()
+        if strokes is not None:
+            labels = torch.cat((labels, strokes[..., :len(PATTERNS)] > .5), -1)
+        evaluated = facts[..., -1].bool()
         if valid is not None:
-            eligible &= valid
-        masked = facts.index_fill(-1, self.relation_ids, 0.)
-        scores = self.recognize(self.encoder(masked)).index_select(-1, self.relation_outputs)
+            evaluated &= valid
+        eligible = labels.any(-1) & evaluated
+        scores = (self._masked_scores(facts) if history is None else
+                  self._masked_scores(torch.cat((history, facts), -2))[..., history.size(-2):, :])
+        scores = scores[..., :labels.size(-1)]
+        if self.author_context:
+            scores = scores.clone()
+            pair = slice(len(RELATIONS), len(self.relations))
+            scores[..., pair] = self._subtype_odds(scores[..., pair])
+            if strokes is not None:
+                scores[..., -3:] = self._subtype_odds(scores[..., -3:])
         best = scores.argmax(-1, keepdim=True)
         matches = labels.gather(-1, best).squeeze(-1)
         counts = torch.stack(((matches & eligible).sum(), eligible.sum()))
@@ -252,18 +553,25 @@ class ConfigurationGroups(nn.Module):
             return counts
         # Multiple relations can coexist. Each goes into its own denominator,
         # but only the top-scoring one can count as a hit for that event.
-        present = (labels & eligible[..., None]).reshape(-1, len(self.relations))
-        hits = present & (best.reshape(-1, 1) == torch.arange(len(self.relations), device=facts.device))
-        return torch.cat((counts, hits.sum(0), present.sum(0)))
+        present = (labels & eligible[..., None]).reshape(-1, labels.size(-1))
+        hits = present & (best.reshape(-1, 1) == torch.arange(labels.size(-1), device=facts.device))
+        detail = torch.cat((counts, hits.sum(0), present.sum(0)))
+        if multilabel:
+            calls = ((scores > 0) & evaluated[..., None]).reshape_as(present)
+            detail = torch.cat((detail, (calls & present).sum(0), calls.sum(0)))
+        return detail
 
-    def validation_counts(self, batch, choices=None, *, breakdown=False):
+    def validation_counts(self, batch, choices=None, *, breakdown=False, multilabel=False):
         truth = batch['levare_group_facts'][:, HISTORY:]
         valid = batch['levare_group_weight'][:, :-1] > 0
         if 'sample_weight' in batch:
             valid &= batch['sample_weight'][:, None] > 0
         if 'mechanics_rows' in batch:
             valid &= ~batch['mechanics_rows'][:, None]
-        counts = self.masked_recognition(truth, valid, breakdown=breakdown)
+        history = batch['levare_group_facts'][:, HISTORY-3:HISTORY] if self.author_context else None
+        strokes = batch['levare_author'][:, 1:, -len(STROKES):] if self.author_context else None
+        counts = self.masked_recognition(truth, valid, breakdown=breakdown,
+                                         history=history, multilabel=multilabel, strokes=strokes)
         if choices is None:
             return counts
         # Report greedy occupancy separately from seeded generation. Slots
@@ -272,7 +580,7 @@ class ConfigurationGroups(nn.Module):
         selected = (choices[:, :-1, None] == slots) & valid[..., None] & truth[..., -1:].bool()
         return torch.cat((counts, selected.sum((0, 1))))
 
-    def propose_groups(self, facts, clocks, plan):
+    def propose_groups(self, facts, clocks, plan, authored=None):
         # clocks[i] is the time of the last closed event, not the target.
         grid = plan['music_beats'].masked_fill(~plan['mask'], float('inf')).contiguous()
         offset = torch.searchsorted(grid, clocks[..., 0].contiguous(), right=True)
@@ -286,9 +594,23 @@ class ConfigurationGroups(nn.Module):
         encoded, tracks, active, close = self._read(facts)
         hidden = self.combine(torch.cat((tracks, encoded[:, HISTORY-1:], music, change,
                                          clocks[..., 1:]), dim=-1))
+        opening = None
+        if self.author_context:
+            # Compare the completed prefix with a music-only forecast, never
+            # the human target or a previously sampled plan. In particular a
+            # new idea is allowed to depart from an earlier refrain.
+            profile = _gather(plan['section_profile'].detach(), left)
+            upcoming_change = _gather(plan['next_section_change'], left)
+            paired = self.pair_motion(self._pair_traces(facts[:, HISTORY-2:])[:, 1:])
+            opening = self.start_prior(self._start_features(facts[:, HISTORY-1:], authored)).float()
+            # The estimate is a cue, not another observation. Only human
+            # movement starts can train it. Do not write it to the journal.
+            context = torch.cat((authored, paired, profile - authored[..., :len(PROFILE)], upcoming_change,
+                                 opening.detach().sigmoid()), -1)
+            hidden = hidden + .5 * self.author(context).tanh()
         proposals = self.propose(hidden).float().reshape(*hidden.shape[:2], CHOICES, LATENT).tanh()
         scores = self.rank(hidden).float()
-        return hidden, proposals, scores, encoded, active, close, left
+        return hidden, proposals, scores, encoded, active, close, left, opening
 
     def _select(self, scores, proposals, batch, anchor):
         logits = scores[..., :CHOICES]
@@ -319,13 +641,15 @@ class ConfigurationGroups(nn.Module):
             chosen = chosen + (soft - soft.detach())
         return chosen * scores[..., -1:].sigmoid(), best
 
-    def _demonstration(self, truth, weight):
+    def _demonstration(self, truth, weight, strokes=None, starts=None):
         # Compare the motion across subdivisions without letting the clock,
         # absolute pads or chart density identify the demonstration. Relative
         # wait/trace contacts remain observable. The writer still gets time.
         interaction = truth.index_select(-1, self.interaction_ids).clamp(0., 1.)
         shape = torch.cat((self._shape_targets(truth), interaction), -1)
         current = self.motion(shape)
+        if strokes is not None:
+            current = current + self.motion_hint(strokes)
         following = F.pad(current[:, 1:], (0, 0, 0, 1))
         alive = (1. - self.boundary(current).float().sigmoid().mean(-1)) * (weight > 0)
         windows = F.pad(current, (0, 0, 0, HISTORY - 1)).unfold(1, HISTORY, 1)
@@ -333,7 +657,41 @@ class ConfigurationGroups(nn.Module):
         summary = (windows * sustain[:, :, None]).sum(-1) / sustain.sum(-1, keepdim=True).clamp_min(.1)
         following = following * F.pad(weight[:, 1:].gt(0), (0, 1))[..., None]
         ordered = self.teacher(torch.cat((current, following, summary), -1))
+        if starts is not None:
+            # A short slice can end on the opening Tap. Preserve the gist
+            # of its witnessed continuation without passing any future pad,
+            # clock or hand to the causal planner.
+            ordered = ordered + self.start_hint(starts.clamp_min(0).float())
         return (ordered + summary).float().tanh()
+
+    def _start_cost(self, reference, proposals, scores, arrived, starts, weight, opening, adjustment):
+        """Learn likely beginnings from music and history, not a slot ID.
+
+        Compare all proposals to the human continuation. Marginalize the
+        unobserved choice, including when two proposals are equally good.
+        Never use the model's chosen gesture as anyone's training label.
+        """
+        valid = starts.ge(0)
+        target = starts.clamp_min(0).float()
+        # Separate a shared rhythm/history estimate from what each proposed
+        # realization adds. Once timing is known the prior may change; no
+        # proposal can supply evidence for its own correctness.
+        base = torch.stack((opening, opening + adjustment))[:, :, :-1]
+        ranks = torch.stack((scores, arrived))[:, :, :-1, :CHOICES]
+        correction = self.start_response(torch.cat((reference.unsqueeze(2), proposals[:, :-1]), 2)).float()
+        logits = base.unsqueeze(-2) + correction
+        error = F.binary_cross_entropy_with_logits(logits, target[:, :, None].expand_as(logits),
+                                                   reduction='none')
+        mass = (1. + 4. * target) * valid
+        cost = (error * mass[:, :, None]).sum(-1) / valid.sum(-1, keepdim=True).clamp_min(1)
+        choice = -(ranks.log_softmax(-1) - cost[..., 1:]).logsumexp(-1)
+        report = None
+        if not self.training:
+            # Only scores computed from the prefix, audio and (for the second
+            # reading) actual time. The demonstration is column zero, omitted.
+            expected = (ranks.softmax(-1)[..., None] * logits[..., 1:, :].sigmoid()).sum(-2)
+            report = start_ranks(torch.cat((expected, base.sigmoid())), starts, weight)
+        return _average((choice + cost[..., 0]).mean(0), weight * valid.any(-1)), report
 
     def _different_continuations(self, facts, proposals, reference, relation, weight):
         """Two genuinely different continuations of comparable entries.
@@ -379,8 +737,8 @@ class ConfigurationGroups(nn.Module):
         cuts = ((stop > .5) | (affinity < .25) | ~valid).cumsum(1)
         return (cuts == cuts[row, anchor, None]) & valid
 
-    def _learn(self, batch, outputs, observed):
-        hidden, proposals, scores, encoded, membership, close, _ = outputs
+    def _learn(self, batch, outputs, observed, arrived=None, adjustment=None):
+        hidden, proposals, scores, encoded, membership, close, _, opening = outputs
         truth = batch['levare_group_facts'][:, HISTORY:]
         weight = batch['levare_group_weight'][:, :-1] * truth[..., -1]
         if 'sample_weight' in batch:
@@ -406,13 +764,17 @@ class ConfigurationGroups(nn.Module):
         previous = membership[:, HISTORY-1:-1]
         shared = previous * membership[:, HISTORY:] * (1.-close[:, HISTORY:])
         link = 1. - (1.-shared).prod(-1)
-        connected = (relation[..., :4].amax(-1) > 0) | (interaction[..., :3].amax(-1) > 0)
+        # A pass through a contact or across a star head gives a connection.
+        # Merely tapping while a different hand is occupied gives concurrency,
+        # not proof that the two successive taps belong to one movement.
         overlap = interaction[..., :3].amax(-1)
+        connected = (relation[..., :4].amax(-1) > 0) | (interaction[..., 2:].amax(-1) > 0)
+        overlap = torch.maximum(overlap, truth[..., INDEX['holding']].clamp(0, 1))
         if self.parallel_sweeps:
             paired = relation[..., len(RELATIONS):].amax(-1)
             connected |= paired.bool()
             overlap = torch.maximum(overlap, paired)
-        separated = (truth[..., INDEX['gap_change']] > .65) & ~connected
+        separated = (truth[..., INDEX['gap_change']] > .65) & ~connected & (overlap == 0)
         edge_weight = weight * (connected | separated) * batch['levare_group_facts'][:, HISTORY-1:-1, -1]
         continuity = _average((link - connected.float()).square(), edge_weight)
         # A trajectory can intersect a concurrent tap chain. Supervise the
@@ -420,6 +782,15 @@ class ConfigurationGroups(nn.Module):
         count = membership[:, HISTORY:].sum(-1)
         occupancy = _average((count - 1. - overlap).square(), weight)
         recognition = _average(recognition, weight) + continuity + .1 * occupancy
+        strokes = None
+        if self.author_context:
+            # Include the three preceding contacts, so ABAB and ABCB are
+            # identifiable without reading the result bits being tested.
+            strokes = batch['levare_author'][:, 1:, -len(STROKES):]
+            masked = self._masked_scores(batch['levare_group_facts'][:, HISTORY-3:])[:, 3:]
+            labels = torch.cat((relation, strokes[..., :len(PATTERNS)]), -1)
+            recognition = recognition + _average(binary(masked, labels)
+                                                  + .1 * self._shape_competition(masked, labels), weight)
 
         forecast = self.forecast(hidden[:, :-1])
         future_moves, future_contact = forecast.split([len(self.relations), len(INTERACTIONS)], -1)
@@ -428,14 +799,31 @@ class ConfigurationGroups(nn.Module):
         contact = _average(binary(self.interactions(current), interaction)
                            + binary(future_contact, interaction), contact_weight)
 
-        reference = self._demonstration(truth, weight)
+        starts = batch.get('levare_starts') if self.author_context else None
+        reference = self._demonstration(truth, weight, strokes, starts)
         signatures = torch.cat((relation, interaction), -1)
         recognition = recognition + _average(binary(self.read_motion(reference), signatures), weight)
+        if strokes is not None:
+            # A single code can support a sweep AND individual strikes. The
+            # choice of hand has a separate abstention target from complete
+            # hand paths and cannot be inferred from a mere row of pads.
+            read = self.stroke_response(reference).float()
+            actual_stroke = self.stroke_response(observed[:, :-1]).float()
+            perception = binary(read[..., :-2], strokes) + binary(actual_stroke[..., :-2], strokes)
+            recognition = recognition + .5 * _average(perception, weight)
+            signatures = torch.cat((signatures, strokes[..., :len(PATTERNS)]), -1)
+            links = batch.get('levare_gesture_hands')
+            if links is not None:
+                same, known, available = links.unbind(-1)
+                linkage = F.binary_cross_entropy_with_logits(actual_stroke[..., -2], same, reduction='none')
+                abstention = F.binary_cross_entropy_with_logits(actual_stroke[..., -1], known, reduction='none')
+                recognition = recognition + .2 * _average(linkage * known + abstention, weight * available)
         # Cross-event contrast keeps similar directions close across tempi.
         # A stationary teacher that maps every phrase to the same vector
         # cannot satisfy these order and contact constraints.
         distinct = (signatures - signatures.roll(1, 1)).abs().amax(-1)
         paired = weight * distinct * weight.roll(1, 1).gt(0)
+        paired[:, 0] = 0.  # The first target never follows the last one.
         separation = (reference - reference.roll(1, 1)).square().mean(-1)
         recognition = recognition + _average(F.relu(.12 - separation), paired)
         goal = torch.cat((relation, time), -1)
@@ -450,6 +838,15 @@ class ConfigurationGroups(nn.Module):
         wrong_cost = self.action_cost(reference.roll(1, 1).detach(), truth)
         execution = execution + _average(reference_cost, weight)
         execution = execution + _average(F.relu(.1 + reference_cost - wrong_cost.detach()), paired)
+        if self.author_context:
+            previous_rows = batch['levare_group_facts'][:, HISTORY-1:-1]
+            pair_column = PARALLEL_INDEX['pair_step_low']
+            moving_pair = truth[..., pair_column:pair_column+2].abs().sum(-1) > 0
+            landings = truth[..., INDEX['pad_1']:INDEX['pad_8']+1]
+            demonstrated = self._pair_logits(reference, previous_rows)
+            proposed = self._pair_logits(observed[:, :-1], previous_rows)
+            execution = execution + _average(
+                .5 * (binary(demonstrated, landings) + binary(proposed, landings)), weight * moving_pair)
         # Multiple hypotheses compete by how well they explain the reference.
         # There is no reward for frequency or for reselecting one's own idea.
         error = (proposals[:, :-1] - reference.detach()[:, :, None]).square().mean(-1)
@@ -459,23 +856,75 @@ class ConfigurationGroups(nn.Module):
         use = (distance(neutral, goal) - fit.detach()).clamp(0., .05) * 20
         gate = F.binary_cross_entropy_with_logits(scores[:, :-1, -1], use, reduction='none')
         selection = _average(-mixture.logsumexp(-1) + gate, weight)
+        if arrived is not None:
+            # Both ranks are supervised by the human continuation. The
+            # initial decision never becomes a target for the second one.
+            confirmed = arrived[:, :-1]
+            adjusted = confirmed[..., :CHOICES].log_softmax(-1) - error / .08
+            commit = F.binary_cross_entropy_with_logits(confirmed[..., -1], use, reduction='none')
+            selection = .5 * (selection + _average(-adjusted.logsumexp(-1) + commit, weight))
         selection = selection + self._different_continuations(
-            batch['levare_group_facts'], proposals[:, :-1], reference, relation, weight)
+            batch['levare_group_facts'], proposals[:, :-1], reference, signatures, weight)
+        ranks = None
+        if starts is not None and arrived is not None:
+            cost, ranks = self._start_cost(reference, proposals, scores, arrived, starts, weight,
+                                           opening, adjustment)
+            selection = selection + .5 * cost
         loss = .05 * recognition + .05 * selection + .03 * execution + .05 * contact
         metrics = dict(levare_group_mass=weight.sum().detach(), levare_group_loss=loss,
                        levare_recognition_loss=recognition.detach(),
                        levare_selection_group_loss=selection.detach(),
                        levare_interaction_loss=contact.detach(), levare_execution_loss=execution.detach())
+        if ranks is not None:
+            metrics['levare_start_ranks'] = ranks
         return reference, metrics
 
+    def _start_adjustment(self, landing):
+        timing = self._start_timing(landing[..., :1].remainder(1.), landing[..., 1:])
+        return self.start_clock(timing).float()
+
+    def _arrive(self, prepared, landing, plan, adjustment=None):
+        # Re-rank the SAME possible continuations exactly once, when the
+        # writer finishes the fractional beat. No selected ID or sampled
+        # confidence is fed back. Reuse the counter draw to isolate new facts.
+        hidden, proposals, scores, anchor = prepared
+        grid = plan['music_beats'].masked_fill(~plan['mask'], float('inf')).contiguous()
+        at = (torch.searchsorted(grid, landing[..., 0].contiguous(), right=True) - 1).clamp_min(0)
+        change = self.music(_gather(plan['vectors'], at) - _gather(plan['vectors'], anchor))
+        if adjustment is None:
+            adjustment = self._start_adjustment(landing)
+        cue = torch.cat((hidden, change, landing[..., 1:], adjustment.detach().tanh()), -1)
+        return scores + self.arrival(cue).float()
+
+    def _project(self, hidden, code, facts):
+        delta = self.write(torch.cat((hidden, code), -1)).tanh() * .35
+        actions = self._action_delta(code, facts)
+        return torch.cat((delta, actions.to(delta.dtype)), -1)
+
+    def arrive_stream(self, prepared, landing, plan, batch, facts):
+        hidden, proposals, _, anchor = prepared
+        scores = self._arrive(prepared, landing, plan)
+        code, _ = self._select(scores, proposals, batch, anchor)
+        if 'levare_group_override' in batch:
+            code = batch['levare_group_override'].expand_as(code)
+        return self._project(hidden, code, facts)
+
     def forward(self, batch, plan, *, learn=False):
-        outputs = self.propose_groups(batch['levare_group_facts'], batch['levare_group_clock'], plan)
-        hidden, proposals, scores, _, active, close, anchor = outputs
+        outputs = self.propose_groups(batch['levare_group_facts'], batch['levare_group_clock'], plan,
+                                      batch.get('levare_author'))
+        hidden, proposals, scores, _, active, close, anchor, _ = outputs
         chosen, indices = self._select(scores, proposals, batch, anchor)
+        prepared = (hidden, proposals, scores, anchor)
+        initial, early = indices, chosen
+        arrived = adjustment = None
+        if self.author_context and 'levare_landing' in batch:
+            adjustment = self._start_adjustment(batch['levare_landing'])
+            arrived = self._arrive(prepared, batch['levare_landing'], plan, adjustment)
+            chosen, indices = self._select(arrived, proposals, batch, anchor)
         metrics = {}
         causal = chosen
         if learn and chosen.size(1) > 1:
-            reference, metrics = self._learn(batch, outputs, chosen)
+            reference, metrics = self._learn(batch, outputs, chosen, arrived, adjustment)
             probability = .5 * max(0., 1. - self.progress / .6)
             if self.training and probability > 0:
                 guide = torch.rand_like(reference[..., 0]) < probability
@@ -484,11 +933,25 @@ class ConfigurationGroups(nn.Module):
                 chosen = torch.cat((guided, chosen[:, -1:]), dim=1)
         if 'levare_group_override' in batch:
             chosen = batch['levare_group_override'].expand_as(chosen)
-        def project(code):
-            delta = self.write(torch.cat((hidden, code), -1)).tanh() * .35
-            actions = self._action_delta(code, batch['levare_group_facts'])
-            return torch.cat((delta, actions.to(delta.dtype)), -1)
-        delta = project(chosen)
-        auxiliary = delta if causal is chosen else project(causal)
+            early = chosen
+        facts = batch['levare_group_facts']
+        if self.author_context and causal is not chosen and 'levare_group_override' not in batch:
+            # A demonstration summarizes a whole future movement. Teach its
+            # output mapping at this decision only, never store the answer in
+            # a decoder state that subsequent time predictions can attend to.
+            auxiliary = self._project(hidden, causal, facts)
+            delta = torch.cat((auxiliary[..., :self.write.out_features],
+                               self._action_delta(chosen, facts).to(auxiliary.dtype)), -1)
+        else:
+            delta = self._project(hidden, chosen, facts)
+            auxiliary = delta if causal is chosen else self._project(hidden, causal, facts)
+        if arrived is not None:
+            # Before F: only the initial score and completed prefix are
+            # available. Even scheduled demonstrations are post-time only.
+            before = self._project(hidden, early, facts)
+            delta = torch.stack((before, delta), 2).flatten(1, 2)
+            auxiliary = delta if causal is chosen else torch.stack((before, auxiliary), 2).flatten(1, 2)
+            scores = arrived
         return dict(delta=delta, causal=auxiliary, metrics=metrics, choice=indices,
+                    prepared=prepared, initial_choice=initial,
                     confidence=scores[..., -1].sigmoid(), active=active, close=close)

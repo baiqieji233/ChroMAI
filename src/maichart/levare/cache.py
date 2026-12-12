@@ -21,13 +21,18 @@ def _read_valid(destination, valid):
     return None
 
 
-def read_or_build(root, schema, identity, build, valid, *, single_writer=False):
-    if not root or identity is None:
-        return build()
+def cache_path(root, schema, identity):
     encoded = json.dumps(identity, sort_keys=True, default=str).encode()
     digest = hashlib.sha256(encoded).hexdigest()
     directory = Path(root) / 'levare' / schema / digest[:2]
-    destination = directory / (digest + '.npz')
+    return directory / (digest + '.npz')
+
+
+def read_or_build(root, schema, identity, build, valid, *, single_writer=False, compress=False):
+    if not root or identity is None:
+        return build()
+    destination = cache_path(root, schema, identity)
+    directory, digest = destination.parent, destination.stem
     cached = _read_valid(destination, valid)
     if cached is not None:
         return cached
@@ -37,18 +42,19 @@ def read_or_build(root, schema, identity, build, valid, *, single_writer=False):
             cached = _read_valid(destination, valid)
             if cached is not None:
                 return cached
-            return _publish(directory, destination, build, valid)
-    return _publish(directory, destination, build, valid)
+            return _publish(directory, destination, build, valid, compress)
+    return _publish(directory, destination, build, valid, compress)
 
 
-def _publish(directory, destination, build, valid):
+def _publish(directory, destination, build, valid, compress):
     arrays = build()
     directory.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=directory, suffix='.tmp', delete=False) as stream:
             temporary = Path(stream.name)
-            np.savez(stream, **arrays)
+            save = np.savez_compressed if compress else np.savez
+            save(stream, **arrays)
         for delay in (0.05, 0.1, 0.2, None):
             try:
                 os.replace(temporary, destination)

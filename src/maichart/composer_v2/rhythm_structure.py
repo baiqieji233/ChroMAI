@@ -278,6 +278,31 @@ def match_reference(profile, cursor, *, min_shift, alternative_draw=None, ahead_
                 alternative_shift=int(shifts[alternative]), alternative_score=float(scores[alternative]))
 
 
+def source_features(profile, target, shift):
+    """Read the corresponding interval without snapping an acoustic shift.
+
+    The arrays used by rhythm and music share an onset grid. Wrap from the
+    previous source beat into the next one, never around a single beat. The
+    integer path is identical to the original Composer v2 reference read.
+    """
+    whole = math.ceil(shift)
+    source = target - whole
+    fraction = whole - shift
+    if not fraction:
+        return profile.semantic[source], profile.onset[source], profile.onset_raw[source]
+    semantic = (profile.semantic[source] * (1. - fraction)
+                + profile.semantic[np.minimum(source+1, len(profile.semantic)-1)] * fraction)
+    bins = profile.onset_raw.shape[1]
+    index = source[:, None] * bins + np.arange(bins)[None, :]
+    offset = fraction * bins
+    index += int(offset)
+    mix = offset - int(offset)
+    flat = profile.onset_raw.ravel()
+    raw = flat[index.clip(max=len(flat)-1)] * (1.-mix) + flat[(index+1).clip(max=len(flat)-1)] * mix
+    pattern = _unit_rows(raw - raw.mean(1, keepdims=True))
+    return semantic, pattern, raw
+
+
 def local_evidence(profile, beats, shift, *, start, end):
     """Audio-only source/target comparison at each displayed or queried position.
 
@@ -289,15 +314,16 @@ def local_evidence(profile, beats, shift, *, start, end):
     beats = np.asarray(beats, dtype=np.float64).reshape(-1)
     out = np.zeros((len(beats), EVIDENCE_FEATURES), dtype=np.float32)
     if shift is None or not len(beats):return out
-    target = np.floor(beats).astype(np.int64); source = target - int(shift)
+    target = np.floor(beats).astype(np.int64); source = target - math.ceil(shift)
     valid = ((beats >= float(start)) & (beats < float(end)) &
              (target >= 0) & (target < profile.beats) & (source >= 0) & (source < profile.beats))
     rows = np.flatnonzero(valid)
     if not len(rows):return out
-    t, s = target[rows], source[rows]
-    semantic = (profile.semantic[t] * profile.semantic[s]).sum(1)
-    onset = (profile.onset[t] * profile.onset[s]).sum(1)
-    raw_t, raw_s = profile.onset_raw[t], profile.onset_raw[s]
+    t = target[rows]
+    prior, pattern, raw_s = source_features(profile, t, shift)
+    semantic = (profile.semantic[t] * prior).sum(1)
+    onset = (profile.onset[t] * pattern).sum(1)
+    raw_t = profile.onset_raw[t]
     strength_t, strength_s = raw_t.mean(1), raw_s.mean(1)
     strength = (strength_t-strength_s)/(strength_t+strength_s+1e-8)
     bins = np.minimum(REF_ONSET_BINS-1, ((beats[rows]-t)*REF_ONSET_BINS).astype(np.int64))

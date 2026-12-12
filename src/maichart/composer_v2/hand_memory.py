@@ -44,7 +44,7 @@ class HandMemory(nn.Module):
             xy.append((x/radius,-y/radius))
         self.register_buffer('pad_xy',torch.tensor(xy),persistent=False)
 
-    def forward(self,hidden,rows,start,state,mechanics,feedback):
+    def forward(self,hidden,rows,start,state,mechanics,feedback, *, snapshot=None, reuse=None):
         if mechanics is not None:
             hidden=torch.where(mechanics[:,None,None],hidden.detach(),hidden)
         logits=self.readout(hidden).unflatten(-1,(len(FIELDS),3))
@@ -52,6 +52,19 @@ class HandMemory(nn.Module):
             DiskSpatialHistory._remember(state,'logits',logits.detach(),start)
         if not feedback or rows is None:
             return logits,None
+        # Intermediate grammar tokens have no closed contacts of their own.
+        # Their feedback reads only prior committed rows. Reuse that exact
+        # result while the parser is still on the same immutable snapshot.
+        # Keep logits and the empty evidence row for replay/diagnostics.
+        reusable = (snapshot is not None and reuse is not None and state is not None
+                    and not self.training and not torch.is_grad_enabled() and mechanics is None
+                    and not snapshot[tl.FIRST] and not snapshot[tl.SECOND] and not snapshot[tl.PREVIOUS]
+                    and not snapshot[tl.RETURN] and rows.shape[:2] == (1, 1))
+        cached = reuse.get('hand_feedback') if reusable else None
+        if cached is not None and cached[0] is snapshot and cached[1] == start:
+            DiskSpatialHistory._remember(state, 'evidence', cached[2], start)
+            reuse['hand_feedback'] = (snapshot, start+1, cached[2], cached[3])
+            return logits, cached[3]
         rows=rows.long()
         p,lean,_=evidence(logits.detach())
         signed=2*p-1
@@ -60,6 +73,7 @@ class HandMemory(nn.Module):
         # it never increments support; a branch rewind overwrites that suffix.
         history=torch.cat((accepted,rows[...,:2].to(accepted.dtype),
                            rows[...,tl.PREVIOUS,None].to(accepted.dtype)),dim=-1)
+        entry = history
         if state is not None:
             DiskSpatialHistory._remember(state,'evidence',history,start)
             history=state['evidence'][:,:start+rows.size(1)]
@@ -86,6 +100,8 @@ class HandMemory(nn.Module):
         if self.training:
             features=features*(torch.rand((len(rows),1,1),device=rows.device)>=.15)
         adjustment=.25*torch.tanh(self.execute(features.to(hidden.dtype)))
+        if reusable:
+            reuse['hand_feedback'] = (snapshot, start+1, entry, adjustment)
         return logits,adjustment
 
 

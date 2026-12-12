@@ -3,7 +3,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .data import ACTION_ROLES, HOLD, LIFT, MAX_CHANGES, SLIDE
+from .data import ACTION_ROLES, HOLD, LIFT, MAX_CHANGES, SLIDE, SWEEP
 from .sections import PROFILE, SectionIntent, anchor_profile
 
 
@@ -25,7 +25,7 @@ class ActionSelector(nn.Module):
         nn.init.zeros_(self.read[-1].weight)
         nn.init.zeros_(self.read[-1].bias)
 
-    def forward(self, states, batch):
+    def forward(self, states, batch, *, section_prediction=None):
         valid = batch['levare_music_mask']
         previous = torch.cat((states[:, :1], states[:, :-1]), 1)
         following = torch.cat((states[:, 1:], states[:, -1:]), 1)
@@ -36,7 +36,7 @@ class ActionSelector(nn.Module):
         # A past musical counterpart is evidence for a possible reprise; the
         # same sound pointing forward has a different compositional meaning.
         counterpart = states.gather(1, matches[..., None].expand_as(states))
-        profile = self.sections(states, batch)
+        profile = self.sections(states, batch) if section_prediction is None else section_prediction
         if 'section_density' in batch:
             profile = anchor_profile(profile, batch['section_density'])
         cues = torch.cat((states, states - previous, (following - states) * has_next[..., None],
@@ -82,7 +82,7 @@ class ActionSelector(nn.Module):
         return torch.where((codes == HOLD) | (codes == SLIDE), end.maximum(beats), float('inf'))
 
     @staticmethod
-    def loss(logits, occurrence, targets, observed, song_weight):
+    def loss(logits, occurrence, targets, observed, song_weight, sweep_support=None):
         # Case versus background: compare each kind of observed transition to
         # arbitrary approved positions in the SAME recording. A track-wide
         # constant carries no evidence for preferring one position to another.
@@ -94,7 +94,10 @@ class ActionSelector(nn.Module):
         weight = song_weight[:, None] * mass / count.clamp_min(1).sqrt()
         contrast = ((witness + background) * weight).sum() / weight.sum().clamp_min(1e-6)
         coverage = song_weight[:, None] * observed
-        actual = F.binary_cross_entropy_with_logits(occurrence, (targets > 0).float(), reduction='none').mean(-1)
+        presence = (targets > 0).float()
+        if sweep_support is not None:
+            presence[..., SWEEP-1] = sweep_support
+        actual = F.binary_cross_entropy_with_logits(occurrence, presence, reduction='none').mean(-1)
         return contrast + (actual * coverage).sum() / coverage.sum().clamp_min(1e-6)
 
 

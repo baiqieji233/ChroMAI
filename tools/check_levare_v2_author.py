@@ -1,0 +1,425 @@
+"""CPU regressions for causal planning, timing, draft review and streaming replay."""
+from fractions import Fraction
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import contextlib
+import io
+import subprocess
+import sys
+
+import numpy as np
+import torch
+
+from maichart.composer_v2.hand_timeline import N_HOLD, Timeline
+from maichart.composer_v2.model import ComposerV2Config, build_model
+from maichart.composer_v2.music_evidence import paired_music_features
+from maichart.composer_v2.rhythm_structure import BeatProfile, local_evidence
+from maichart.composer_v2.stream_data import collate_stream
+from maichart.composer_v2.stream_generate import EventSampler
+from maichart.event_timing import EventPoint, EventTempo
+from maichart.levare.author_context import COUNTS, STROKES, Sections, Journal
+from maichart.levare.data import SWEEP, TURN, CHORD, HOLD, SLIDE, teacher_plan, _writer_pair
+from maichart.levare.group_data import (HISTORY, PARALLEL_INDEX as FIELD, PARALLEL_WIDTH, History,
+    LevareV2Dataset, StreamingGroups, observations, observe, _arrival_at, _pack, _unpack,
+    STARTS, movement_starts)
+from maichart.levare.sections import next_section_change
+from maichart.levare.review import _native_replay, _targets, _tail_options
+from maichart.tempo_clock import TempoClock
+from check_levare_v2_contract import fixture
+
+
+CLOCK = TempoClock([EventTempo(Fraction(0), 120), EventTempo(Fraction(6), 180)], 0.)
+SECTIONS = Sections((0., 1., 2., 20.), (0, 0, 0), (0., 0., 1.))
+AUTHOR_WEIGHTS = ('author.weight', 'arrival.weight', 'pair_action.weight', 'write_action.weight',
+                  'pair_read.weight', 'pair_motion.0.weight',
+                  'start_hint.weight', 'start_response.weight', 'start_prior.weight', 'start_clock.weight',
+                  'masked_transition.2.weight', 'motion_hint.weight', 'stroke_response.weight')
+
+
+def chart(text):
+    return [EventPoint(Fraction(i, 4), atom) for i, atom in enumerate(text.split()) if atom != '_']
+
+
+def facts(points):
+    values = observations(points, CLOCK, parallel_sweeps=True, sections=SECTIONS)
+    np.testing.assert_array_equal(values, _unpack(_pack(values, parallel_sweeps=True),
+                                                   parallel_sweeps=True, author_context=True))
+    return values
+
+
+def check_contacts():
+    for text, key in [('1/2 2/3 3/4', 'paired_sweep'), ('2/4 3/5 4/6h[8:1]', 'paired_sweep'),
+                      ('7/1 8/2 1/3', 'paired_sweep'), ('2/4 3/5 2/4', 'paired_turn'),
+                      ('2/6 3/6 4/6', 'anchored_sweep'), ('1/6 2/5 3/4', 'counter_sweep')]:
+        rows = facts(chart(text))
+        assert rows[-1, FIELD[key]] and rows[-1, FIELD['chord']], text
+        np.testing.assert_array_equal(rows[:-1], facts(chart(text)[:-1]))
+    assert not facts(chart('1/5 3/7 4/8'))[-1, FIELD['paired_sweep']]
+    assert not facts(chart('2/4 3/5 4/6h[8:1] 5/7'))[-1, FIELD['paired_sweep']]
+    for text in ('1 2 _ _ _ _ 3', '1 _ _ _ _ 2 3', '1 2 _ _ _ _ 1'):
+        last = facts(chart(text))[-1]
+        assert not any(last[FIELD[k]] for k in ('turn_back','return_in_two','ring_continuation'))
+    rows = facts(chart('1h[4:1] 2 3 4 5 6 7'))
+    assert rows[:, FIELD['release']].tolist() == [0, 0, 0, 0, 1, 0, 0]
+    # The complete first section survives beyond the history window. Its
+    # counts differ even with identical recent contacts and identical music.
+    a = facts(chart('1-5[8:1] ' + '2 3 4 5 ' * 6))
+    b = facts(chart('1 ' + '2 3 4 5 ' * 6))
+    last_echo_slide = PARALLEL_WIDTH + 2 * len(COUNTS) + COUNTS.index('slides')
+    assert a[-1, last_echo_slide] > b[-1, last_echo_slide] == 0
+    state = History(journal=Journal(SECTIONS))
+    for p in chart('1h[4:1]/3-7[2:1] 2 1 2 1 5h[8:1] 2 _ 3 4 6 _ _ 3 2 6 1'):
+        stamp = _arrival_at(state, p.beat, CLOCK)
+        state, row = observe(state, p, CLOCK, parallel_sweeps=True)
+        assert stamp[1:] == [row[FIELD[k]] for k in ('seconds_gap','tempo','holding','waiting','tracing')]
+
+
+def check_writer_roles():
+    from maichart.composer_v2.stream_codec import StreamCodec
+    from maichart.levare.groups import ConfigurationGroups, WRITER_WIDTH, writer_columns
+    codec = StreamCodec.fit(['1', '1h[4:1]', '1>4[8:1]', '1<4[8:1]', '1V35[4:1]', '1v5[4:1]'])
+    columns = writer_columns(codec, [codec.ids[k] for k in ('P:1','N:tap','N:slide','S:>','S:<','S:V','S:v')])
+    silent = WRITER_WIDTH
+    # Position, first type and subsequent type decisions are independent.
+    assert columns[codec.ids['N:tap']].tolist() == [0, *([silent] * 6)]
+    assert (columns[codec.ids['N:slide']] == silent).all()
+    assert (columns[codec.at_id] == silent).all()
+    first, more = columns[codec.ids['F:0']], columns[codec.end_note_id]
+    assert len(set(first[1:3].tolist()+more[1:3].tolist()+[silent])) == 5
+    assert len(set(columns[codec.ids['P:1'], 3:].tolist()+[silent])) == 5
+    group = ConfigurationGroups(32, parallel_sweeps=True, author_context=True)
+    group.updates.fill_(999)
+    # A confident reader alone cannot promote common Tap over Hold/Slide.
+    with torch.no_grad():
+        group.action.weight.fill_(20.)
+        assert not group._action_delta(torch.ones(1, 1, 32), torch.zeros(1, HISTORY, PARALLEL_WIDTH)).any()
+
+
+def check_plans():
+    pts = [EventPoint(p.beat/2, p.note_text) for p in chart('2/4 3/5 4/6 3/5 2/4 5h[4:1]/7-3[8:1]')]
+    song = SimpleNamespace(points=pts, quality={}, clock=CLOCK, audio=SimpleNamespace(duration_sec=4.))
+    audio = dict(levare_music_seconds=torch.arange(24)/16, levare_music_section=torch.zeros(24,dtype=torch.long),
+                 levare_music_repeat=torch.arange(24), levare_music_repeat_score=torch.zeros(24))
+    result = teacher_plan(song, audio, landmark_actions=True, group_rows=facts(pts))
+    actions = result['levare_action_evidence']
+    assert all(actions[0, i-1] for i in (CHORD,SWEEP)) and actions[3, TURN-1]
+    assert all(actions[5, i-1] for i in (CHORD,HOLD,SLIDE))
+    assert result['levare_section_target'][0, 3:].min() > 0
+    profile = torch.tensor([[[1.],[1.],[3.],[2.],[2.],[0.]]])
+    ids = torch.tensor([[0,0,1,2,2,0]])
+    change = next_section_change(profile, ids, torch.tensor([[1,1,1,1,1,0]], dtype=torch.bool))
+    assert change.flatten().tolist() == [2, 2, -1, 0, 0, 0]
+
+
+def check_playing_options():
+    def pattern(text, division, bpm=162):
+        clock = TempoClock([EventTempo(Fraction(0), bpm)], 0.)
+        points = [EventPoint(Fraction(4*i, division), s) for i,s in enumerate(text.split())]
+        rows = observations(points, clock, parallel_sweeps=True, sections=SECTIONS)
+        song = SimpleNamespace(points=points, quality={}, clock=clock, audio=SimpleNamespace(duration_sec=5.))
+        audio = dict(levare_music_seconds=torch.arange(200)/40, levare_music_section=torch.zeros(200,dtype=torch.long),
+                     levare_music_repeat=torch.arange(200), levare_music_repeat_score=torch.zeros(200))
+        plan = teacher_plan(song, audio, landmark_actions=True, group_rows=rows)
+        return rows, rows[:, -len(STROKES):], plan
+
+    for pitches, index in (('87878787', 1), ('8717273', 2), ('57463524', 3), ('24354657', 3),
+                           ('15263748', 3), ('37261584', 3)):
+        rows, motions, plan = pattern(' '.join(pitches), 16)
+        assert motions[3:, index].all() and not motions[:, 0].any(), pitches
+        assert not rows[:, FIELD['paired_sweep']].any()
+        assert not plan['levare_action_evidence'][:, [SWEEP-1, TURN-1]].any()
+    assert not pattern('1 2 1', 32)[1][:, 1:4].any()
+    assert pattern('1 2 3 2 1', 32)[2]['levare_action_evidence'][:, TURN-1].any()
+    assert not pattern('1/5 3/7 5/1', 32)[0][:, FIELD['paired_sweep']].any()
+    # Two identical paths. Their clocks, not the spellings of the pads,
+    # distinguish the examples. The middle option is deliberately ambiguous.
+    for text in ('5/7 4/6 3/5 2/4', '2/3 3/4 4/5 5/6 6/7', '1 2 3 4'):
+        variants = [pattern(text, div) for div in (32, 16, 8)]
+        sweep, separate = np.stack([m[-1, 4:6] for _,m,_ in variants]).T
+        assert sweep[0] > sweep[1] > sweep[2] and separate[0] < separate[1] < separate[2]
+        assert sweep[1] > .5 and separate[1] > .5
+        assert sweep[0] > separate[0] and sweep[2] < separate[2]
+        for rows, motion, plan in variants:
+            if '/' in text:
+                assert rows[-1, FIELD['paired_sweep']] and not motion[:, 1:4].any()
+            else:
+                assert motion[-1, 0] and not rows[-1, FIELD['paired_sweep']]
+        assert variants[0][2]['levare_sweep_support'].max() > variants[-1][2]['levare_sweep_support'].max()
+        assert variants[0][2]['levare_action_evidence'][:, SWEEP-1].any()
+        assert not variants[-1][2]['levare_action_evidence'][:, SWEEP-1].any()
+    # Same actual interval via two different subdivisions.
+    np.testing.assert_array_equal(pattern('1 2 3', 32, 120)[1], pattern('1 2 3', 24, 160)[1])
+    assert pattern('2/5 3/6 4/7 5h[8:1]/8', 24)[0][-1, FIELD['paired_sweep']]
+    assert pattern('1/4 2/5 3/6 4>1[8:1]/7<4[8:1]', 24)[0][-1, FIELD['paired_sweep']]
+
+
+def check_starts():
+    from maichart.levare.groups import start_ranks
+    # Two real starts tie one comparison and beat another. Unmarked,
+    # unapproved and single-valued slices must not change the denominator.
+    scores = torch.tensor([[[.8], [.8], [.2], [.8], [1.], [1.]],
+                           [[.1], [.3], [.1], [.3], [.1], [.2]]])
+    expected = torch.tensor([[1.5], [.5], [2.]])
+    ranks = start_ranks(torch.stack((scores, 1.-scores)),
+        torch.tensor([[[1], [0], [0], [1], [-1], [0]], [[1]] * 6]),
+        torch.tensor([[1, 1, 1, 1, 1, 0], [1] * 6]))
+    torch.testing.assert_close(ranks, expected)
+    for text, key in [('1 2 3 4 5', 'adjacent_run'), ('7 6 7 6 7 6', 'two_key_trill'),
+                      ('5 7 4 6 3 5 2 4', 'moving_trill'), ('5 4 5 3 5 2 5 1', 'pivot_trill'),
+                      ('2/4 3/5 4/6 5/7', 'paired_sweep'), ('1/6 2/5 3/4', 'counter_sweep')]:
+        values = facts(chart(text))
+        approved = np.ones(len(values), dtype=bool)
+        j = STARTS.index(key)
+        origins = movement_starts(values, approved)
+        assert origins[0, j] == 1 and (origins[:, j] == 1).sum() == 1, text
+        # The witness may not be available at the end of a chart, or the
+        # human may have excluded a crucial hit from movement supervision.
+        assert origins[-1, j] == -1 and (movement_starts(values[:1], approved[:1]) < 0).all()
+        approved[1] = False
+        assert movement_starts(values, approved)[0, j] == -1
+    assert (movement_starts(facts(chart('1 2 1')), [1]*3) != 1).all()
+
+
+def check_fractional_music():
+    raw = np.zeros((8, 12), np.float32)
+    raw[1, 9] = raw[2, 3] = raw[5, 3] = raw[5, 9] = 1
+    centered = raw - raw.mean(1, keepdims=True)
+    profile = BeatProfile(np.ones((8, 2), np.float32), centered / np.maximum(
+        1.e-5, np.linalg.norm(centered, axis=1, keepdims=True)), raw)
+    x = [4.5, 5.25, 5.75, 6.]
+    pair = paired_music_features(profile, x, 3.5, start=5., end=6.)
+    local = local_evidence(profile, x, 3.5, start=5., end=6.)
+    assert pair[[0,-1]].sum() == local[[0,-1]].sum() == 0
+    assert (local[1:3, 5:7] == 1).all()
+    np.testing.assert_allclose(pair[1:3, 33:45], 0., atol=1.e-6)
+
+
+def check_tail_repair():
+    from maichart.composer_v2.generate import _new_guard
+    tempo = [EventTempo(Fraction(0), 220)]
+    def guard():
+        return _new_guard(tempo, 0., 10., guard_options=dict(enabled=True, threshold_ms=200.))
+    points = [EventPoint(Fraction(i+2), v) for i,v in enumerate(
+        ('8<4[4:1]', '4>8[4:1]', '8<4[4:1]', '8>4[4:1]', '8<4[4:1]', '8>4[4:1]', '8'))]
+    _, conflicts = _native_replay(points, guard)
+    assert len(conflicts) == 1
+    options = list(_tail_options(points, (1,3), conflicts))
+    assert len(options) == 2
+    assert not list(_tail_options(points, (3,), conflicts))
+    accepted = []
+    for option in options:
+        assert option[:1] == points[:1] and option[2:] == points[2:]
+        candidate, remaining = _native_replay(option, guard, conflicts)
+        if candidate is not None and not remaining:
+            accepted.append(option[1].note_text)
+    assert accepted == ['4>1[4:1]'], accepted
+
+
+def check_model(root):
+    manifest = fixture(root)
+    (root/'train.txt').write_text('&first=0\n&lv_5=12\n&inote_5=(120){16}'
+        '1h[4:1],2,3,4,2/4,3/5,4/6,3/5,2/4,3-7[8:1],8,5,6,7,8,1,'
+        '2,3,4,5,6,7,8,1,E\n', encoding='utf-8')
+    with contextlib.redirect_stdout(io.StringIO()):
+        data = LevareV2Dataset(manifest, cache_dir=root/'cache', audio_backend='native',
+            max_tokens=512, landmark_actions=True, training_window_events=8,
+            parallel_sweeps=True, author_context=True)
+    config = ComposerV2Config(d_model=32, nhead=4, layers=2, dim_feedforward=64, audio_layers=1,
+        song_layers=1, dropout=0., audio_backend='native', sequence_policy='continuous_events_v1',
+        family='levare_v2', levare_action_grounding=True, levare_action_selection=True,
+        max_tokens=512, levare_parallel_sweeps=True, levare_author_context=True, levare_local_norm=True)
+    codec, song = data.codec, data.songs[0]
+    target = chart('1h[2:1]/3 3/1h[4:2] 1h[4:1]/3')
+    material = data.build_stream(song, [], Fraction(0), training=True, target=target)
+    assert material['levare_material_ids'].tolist() == [1, 1, 2]
+    assert 'levare_starts' not in data.build_stream(song, [], Fraction(0))
+    for division in (32, 16, 8):
+        pts = [EventPoint(Fraction(4*i, division), k) for i,k in enumerate('1234')]
+        view = data.build_stream(song, [], Fraction(0), training=True, target=pts)
+        sample = SimpleNamespace(points=pts, quality={}, clock=song.clock, learning_role='full')
+        assert (_writer_pair(view, sample, codec, 0, len(pts), 1) is not None) == (division == 32)
+    starts = torch.cat([data[i]['levare_starts'] for i in range(len(data))])
+    expected = movement_starts(data._facts(song), np.ones(len(song.points), dtype=bool))
+    np.testing.assert_array_equal(starts, expected)
+    model = build_model(config, codec)
+    group = model.levare_group
+    batch = collate_stream([data[0], data[1]])
+    group.progress = 1.
+    model.train()
+    outputs = model(batch)
+    model.loss(outputs, batch)[0].backward()
+    for k in AUTHOR_WEIGHTS:
+        grad = group.get_parameter(k).grad
+        assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0, k
+    # During early teaching the demonstrator may instruct only a local
+    # output. It cannot leave future actions in the autoregressive prefix.
+    with torch.no_grad():
+        group.progress = 0.
+        group.write.weight.normal_(0, .1)
+        group.write_action.weight.normal_(0, .1)
+        plan = model.encode_audio(batch)['levare_plan']
+        guided = group(batch, plan, learn=True)
+        main, causal = guided['delta'], guided['causal']
+        torch.testing.assert_close(main[..., :32], causal[..., :32], rtol=0., atol=0.)
+        torch.testing.assert_close(main[:, ::2], causal[:, ::2], rtol=0., atol=0.)
+        assert (main[..., 32:] != causal[..., 32:]).any()
+        group.progress = 1.
+    model.eval()
+    with torch.inference_mode():
+        # New projections must not be zero in a causal influence test.
+        for k in (*AUTHOR_WEIGHTS, 'write.weight'):
+            group.get_parameter(k).normal_(0, .1)
+        group.updates.fill_(64)
+        events, beats, valid, *_ = model._draft_events(batch)
+        for i, (s,b) in enumerate(data.windows[:2]):
+            pts = data.songs[s].points[b:data.ranges[i]]
+            torch.testing.assert_close(beats[i, valid[i]], torch.tensor([float(p.beat) for p in pts]))
+            torch.testing.assert_close(events[i, valid[i]], model._embed_groups(
+                [codec.encode_points([p]) for p in pts])[0])
+        def read(text, beat=0):
+            return model._embed_groups([codec.encode_points([EventPoint(Fraction(beat), text)])])
+        assert not torch.allclose(read('1-5[8:1]'), read('5-1[8:1]'))
+        assert not torch.allclose(read('1-5[8:1]/2-6[8:1]'), read('1-6[8:1]/2-5[8:1]'))
+        torch.testing.assert_close(read('1-5[8:1]/2-6[8:1]'), read('2-6[8:1]/1-5[8:1]'))
+        torch.testing.assert_close(read('1-5[8:1]'), read('1-5[8:1]', 7))
+        normal = model(batch)
+        # Removing all future labels must leave every test-time logit alone.
+        unseen = model(dict(batch, levare_starts=torch.full_like(batch['levare_starts'], -1)))
+        torch.testing.assert_close(normal['logits'], unseen['logits'], rtol=0., atol=0.)
+        torch.testing.assert_close(normal['levare_group_choices'], unseen['levare_group_choices'])
+        assert normal['levare_start_ranks'][-1].sum() > 0 and not unseen['levare_start_ranks'].any()
+        fast = model(dict(batch, levare_score_only=True))
+        for key in ('logits', 'levare_group_choices', 'levare_group_loss'):
+            torch.testing.assert_close(normal[key], fast[key], rtol=0, atol=0)
+        assert 'levare_editor_loss' in normal and 'levare_editor_loss' not in fast
+        predictions = dict(rewrite=[.9, .1, .1], priority=[.9, .1, .1], partners=[2, 0, 0])
+        assert all(why != 'learned_pair' for _, _, why in _targets(
+            song.points[:3], [1., 2., 7.], {}, None, predictions))
+        predictions['rewrite'][2] = .92
+        assert any(why == 'learned_pair' for _, _, why in _targets(
+            song.points[:3], [1., 2., 7.], {}, None, predictions))
+        timeline = Timeline(codec, song.clock, target_cursor=0, retain_occupation=True)
+        length = int(batch['token_mask'][0].sum())
+        hand = timeline.extend(batch['input_ids'][0, :length].tolist())
+        heads = torch.where(batch['input_ids'][0] == codec.at_id)[0]
+        assert hand[heads[1], N_HOLD] == 1 and hand[heads[5], N_HOLD] == 0
+        torch.testing.assert_close(torch.tensor(hand), batch['hand_timeline'][0, :length])
+
+        prefix = song.points[:1]
+        target = song.points[1:14]
+        stream = data.build_stream(song, prefix, prefix[-1].beat)
+        inputs = dict(collate_stream([stream]), intent_seed=357)
+        audio = model.encode_audio(inputs)
+        plan = audio['levare_plan']
+        local = audio['local'][audio['local_mask']]
+        torch.testing.assert_close(local.mean(-1), torch.zeros_like(local[..., 0]), atol=1e-5, rtol=0.)
+        assert local.square().mean(-1).max() < 1.0001
+        direct = data.build_stream(song, prefix, prefix[-1].beat, training=True, target=target)
+        check = dict(collate_stream([direct]), intent_seed=357)
+        full = model.group_signal(check, {'levare_plan': plan}, 0, check['input_ids'].size(1))
+        size = len(stream['input_ids'])
+        def make():
+            return StreamingGroups(stream['_group_snapshot'], codec, song.clock, group, inputs, plan)
+        steps = make()
+        tokens = codec.encode_points(target)
+        # Compare every token, including the time between [AT] and F:.
+        for n in range(len(tokens)):
+            step = steps.read(tokens[:n], size, size+n-1)
+            torch.testing.assert_close(step[:, -1], full[:, size+n-1], atol=2e-6, rtol=2e-5)
+        torch.testing.assert_close(steps.read(tokens[:-1], size, 0), full, atol=2e-6, rtol=2e-5)
+        for tail in (target[:5], [*target[:5], EventPoint(Fraction(2), '2/4')], target):
+            alt = codec.encode_points(tail)
+            for n in (len(alt), len(alt)-2, 3, len(alt)):
+                torch.testing.assert_close(steps.read(alt[:n], size, 0), make().read(alt[:n], size, 0),
+                                           rtol=0, atol=0)
+        # Changing the next timing must have no effect *before* its F:.
+        future = check['levare_landing'].clone()
+        future[:, 0, 1:] += 5.
+        modified = model.group_signal(dict(check, levare_landing=future), {'levare_plan': plan}, 0, full.size(1))
+        first_phase = next(i for i,k in enumerate(tokens) if k in codec.phases) + size
+        torch.testing.assert_close(full[:, :first_phase], modified[:, :first_phase], rtol=0, atol=0)
+        assert (modified[:, first_phase] - full[:, first_phase]).abs().max() > 0
+        # Same history, same audio, one complete batched read vs real AR decoding.
+        args = SimpleNamespace(temperature=1., top_p=.95, candidates=1)
+        sampler = EventSampler(model, data, song, prefix, torch.device('cpu'), torch.Generator(), args,
+                               intent_options=dict(intent_seed=357))
+        assert sampler.prefix == check['input_ids'][0, :size].tolist()
+        logits = model.decode(check, model.encode_audio(check), incremental=False)
+        for n in range(len(tokens)):
+            streamed = sampler._logits(tokens[:n])
+            torch.testing.assert_close(streamed, logits[0, size+n-1], rtol=1.e-4, atol=3.e-5)
+
+
+def check_voluntary_changes():
+    from unittest.mock import patch
+    from maichart.composer_v2.generate import _new_guard
+    from maichart.composer_v2.stream_codec import StreamCodec
+    from maichart.levare import review
+
+    tempo = [EventTempo(0, 240.)]
+    song = SimpleNamespace(clock=TempoClock(tempo, 0.), audio=SimpleNamespace(duration_sec=4.))
+    def guard():
+        return _new_guard(tempo, 0., 4.)
+    points = [EventPoint(Fraction(1), '5/7'), EventPoint(Fraction(9, 8), '8')]
+    changed = [EventPoint(Fraction(1), '5/8'), points[1]]
+    # The untouched next hit is only 31.25 ms later. Its static warning
+    # still does not reject a manual first draft, but an edit cannot add it.
+    old, _ = _native_replay(points, guard)
+    trial, findings = _native_replay(changed, guard)
+    assert trial is not None and not findings and not old.review_findings
+    assert any(entry[0] == 'miacode_Overlap' for entry in trial.review_findings)
+    def motion(candidate, *unused, **kwargs):
+        return ({.25: 4.} if candidate == points else {}), 0., True
+    with patch.object(review, '_motion', motion), patch.object(review, 'timing_evidence', return_value=1.), \
+         patch.object(review, '_variants', return_value=[(changed, 'tap_relocation')]):
+        result, _, report = review.review(points, old, codec=StreamCodec.fit(['1']), song=song, tempo=tempo,
+            end_beat=Fraction(8), new_guard=guard, inspect=lambda _: {}, infill=None,
+            bypassed_events=[], max_transactions=1, model_attempts=0)
+    assert result == points and report['transactions'][0]['new_hard_rejections'] == 1
+
+
+def check_ending():
+    from maichart.composer_v2.gap_recovery import MusicGapRecovery
+    stamps = np.arange(0., 90., .01)
+    audible = (stamps >= 32.) & (stamps < 80.)
+    audio = SimpleNamespace(duration_sec=90., mel_times_sec=stamps,
+                            mel=np.column_stack((audible, audible)).astype(np.float32))
+    song = SimpleNamespace(clock=CLOCK, audio=audio)
+    test = MusicGapRecovery(song, end_only=True)
+    end = test._beat(90.)
+    after = test._beat(25.)
+    assert test.window(after, None, end, 0.) is None  # no supporting curve
+    def curve(rate):
+        test.set_curve(dict(points=[dict(time_sec=t, event_rate=rate) for t in (0., 90.)]))
+    curve(0.)
+    assert test.window(after, None, end, 0.) is None
+    curve(4.)
+    begin, stop = test.window(after, None, end, 0.)
+    assert 31.99 < CLOCK.at(begin) <= 32. < CLOCK.at(stop) <= 36.
+    assert test.window(after, test._beat(68.), end, 0.) is None  # intentional gap
+    assert test.window(after, None, test._beat(55.), 0.) is None  # local edit
+    assert test.window(after, None, end, 79.) is None  # sustained action
+    assert test.window(test._beat(77.), None, end, 0.) is None  # fading out
+    test.runs, test.ends = [(32., 35.)], [35.]
+    assert test.window(after, None, end, 0.) is None  # isolated accent
+
+
+if __name__ == '__main__' and len(sys.argv) == 2:
+    torch.set_num_threads(1)
+    torch.manual_seed(51)
+    check_contacts()
+    check_writer_roles()
+    check_plans()
+    check_playing_options()
+    check_starts()
+    check_fractional_music()
+    check_tail_repair()
+    check_voluntary_changes()
+    check_ending()
+    check_model(Path(sys.argv[1]))
+    print('PASS: author history, pre/post-time causality, replay, scoring and draft clocks')
+elif __name__ == '__main__':
+    # Release any memory-mapped audio handles before Windows removes the cache.
+    with TemporaryDirectory() as temp:
+        subprocess.run([sys.executable, '-B', __file__, temp], check=True)

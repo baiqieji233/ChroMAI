@@ -47,7 +47,14 @@ class ComposerV2Config:
     levare_action_selection: bool = False
     levare_phrase_codes: bool = False
     levare_parallel_sweeps: bool = False
+    levare_author_context: bool = False
+    levare_local_norm: bool = False
     def __post_init__(self):
+        if type(self.levare_local_norm) is not bool or self.levare_local_norm and not self.levare_author_context:
+            raise ValueError('局部音乐输出归一化需要新版 Levare v2')
+        if (type(self.levare_author_context) is not bool or
+                self.levare_author_context and not (self.levare_parallel_sweeps and self.levare_action_selection)):
+            raise ValueError('分段成稿记忆需要 Levare v2 的并行扫键和分段构思')
         if type(self.levare_parallel_sweeps) is not bool or self.levare_parallel_sweeps and self.family != LEVARE_V2_FAMILY:
             raise ValueError('并行扫键学习需要 Levare v2')
         if type(self.levare_phrase_codes) is not bool or self.levare_phrase_codes and self.family not in LEVARE_FAMILIES:
@@ -118,6 +125,10 @@ class ComposerV2Config:
             value.pop('levare_phrase_codes')
         if not self.levare_parallel_sweeps:
             value.pop('levare_parallel_sweeps')
+        if not self.levare_author_context:
+            value.pop('levare_author_context')
+        if not self.levare_local_norm:
+            value.pop('levare_local_norm')
         return value
     @classmethod
     def from_dict(cls,value):return cls(**{'condition_policy':'level_only_v1','sequence_policy':'window_v1','audio_layers':2,
@@ -360,6 +371,10 @@ class DecoderBlock(nn.Module):
                 kv=(k,v)
             else:
                 kv=self.self_attention.memory(value)
+            cached_units = state.get('raw_tail')
+            if cached_units is not None:
+                cached_units.copy_(kv[0])
+                kv = (_rms_unit(kv[0]), kv[1])
             old_length=0
             if kv[0].device.type=='cpu' or (kv[0].device.type=='cuda' and not torch.is_grad_enabled()):
                 kv,old_length=self._append_cached_kv(kv,state)
@@ -372,7 +387,7 @@ class DecoderBlock(nn.Module):
             if unit_keys:
                 kv=(self._cpu_unit_keys(kv[0],state),kv[1])
             attended=self.self_attention(value,kv=kv,key_mask=token_mask,causal=True,past_length=old_length,
-                projected_query=q,key_normalized=unit_keys)
+                projected_query=q,key_normalized=unit_keys or cached_units is not None)
         else:
             # With right padding, active causal queries cannot see the padded suffix.
             mask = None if self.training and self.flash_self_attention and right_padded else token_mask
@@ -627,6 +642,11 @@ class ComposerV2(nn.Module):
         mask=mask.clone();mask[:,0]|=~mask.any(-1)
         for layer in self.audio_blocks:
             local = self._training_block(layer, local, mask, local_audio=True)
+        if self.config.levare_local_norm:
+            # All decoder blocks read these values. Q/K normalization alone
+            # does not bound the scale of their shared value stream. Normalize
+            # each frame once, without pooling across attacks or musical rests.
+            local = F.layer_norm(local, (local.size(-1),))
         return dict(local=local, local_mask=mask, local_beats=beats)
 
     def encode_beat_features(self, batch):
@@ -693,6 +713,7 @@ class ComposerV2(nn.Module):
             if 'self_kv' in layer:
                 layer['self_kv']=tuple(value[:,:,:length] for value in layer['self_kv'])
         state['length']=length
+        state.pop('hand_feedback', None)
         state.pop('cuda_graph_tail',None)
         state.pop('last_segment',None)
     def condition_context(self,batch):
@@ -842,6 +863,10 @@ class ComposerV2(nn.Module):
                     edit_inputs['groups'] = groups
         step = getattr(runtime, 'step', None) if use_cache else None
         accelerated = step(x,condition,beats,batch['token_mask'],cache,state,groups) if step else None
+        if (accelerated is None and step and hasattr(runtime, 'short_step') and isinstance(groups, tuple)
+                and 'tile_ids_cpu' in batch and start and x.size(0) == 1):
+            accelerated = runtime.short_step(x, condition, beats, batch['token_mask'], cache, state,
+                                             groups, tiles[0][start:])
         if accelerated is not None:
             x=accelerated
         else:
@@ -896,8 +921,10 @@ class ComposerV2(nn.Module):
                 offset=int(batch.get('hand_timeline_start',0))
                 rows=timeline[:,start-offset:] if timeline is not None else None
                 memory_state=state.setdefault('hand_memory',{}) if use_cache else None
-                post,extra=self.hand_memory(normalized,rows,start,memory_state,batch.get('mechanics_rows'),
-                    self.config.hand_plan_policy==FEEDBACK and batch.get('use_hand_feedback',True))
+                snapshot = batch.get('hand_snapshot') if single else None
+                feedback = self.config.hand_plan_policy==FEEDBACK and batch.get('use_hand_feedback',True)
+                post, extra = self.hand_memory(normalized, rows, start, memory_state, mechanics, feedback,
+                    snapshot=snapshot, reuse=state if use_cache else None)
                 if extra is not None:
                     # Query and vocabulary restriction match the existing N:/P: channel.
                     target=(hand_state['region'][:,start:length].eq(3) if use_cache
@@ -944,11 +971,13 @@ class ComposerV2(nn.Module):
         logits=F.linear(projected,weight,self.output_bias)
         if group_action is not None:
             actions = score_rows(group_action)
-            tap = score_rows(value).eq(self.group_tap_id)
-            # A Slide's intermediate and end pads must never receive a Tap
-            # movement preference. Shape and type have separate columns.
-            moves = actions[..., :8] * tap[..., None]
-            changes = torch.cat((moves, actions[..., 8:]), -1).index_select(-1, self.group_columns)
+            if self.config.levare_author_context:
+                changes = actions.gather(-1, self.group_write_columns[score_rows(value)])
+            else:
+                # Preserve the original residual for older v2 checkpoints.
+                tap = score_rows(value).eq(self.group_tap_id)
+                moves = actions[..., :8] * tap[..., None]
+                changes = torch.cat((moves, actions[..., 8:]), -1).index_select(-1, self.group_columns)
             logits.index_add_(-1, self.group_components, (strength * changes).to(logits.dtype))
         if hand_bias is not None:
             logits.index_add_(-1,self.hand_plan.ids,score_rows(hand_bias).index_select(-1,self.hand_plan.columns).to(logits.dtype))

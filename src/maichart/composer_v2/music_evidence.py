@@ -115,7 +115,7 @@ def _prepare(profile):
 
 
 def paired_music_features(profile, beats, shift, *, start, end, cache=None):
-    """[queries,48] source/current music at the same aligned integer beat.
+    """[queries,48] source/current music at the same aligned position.
 
     Fields are: coverage; source semantic[16]; current semantic[16];
     current-minus-source onset pattern[12]; source/current log mean flux;
@@ -130,20 +130,22 @@ def paired_music_features(profile, beats, shift, *, start, end, cache=None):
     value = (cache if cache is not None else _CACHE).get(profile)
     finite = np.isfinite(beats)
     target = np.floor(np.where(finite, beats, 0.)).astype(np.int64)
-    source = target - int(shift)
+    source = target - math.ceil(shift)
     valid = (finite & (beats >= float(start)) & (beats < float(end)) &
              (target >= 0) & (target < len(value.semantic)) &
              (source >= 0) & (source < len(value.semantic)))
     rows = np.flatnonzero(valid)
     if not len(rows):
         return result
-    t, s = target[rows], source[rows]
-    current, previous = value.semantic[t], value.semantic[s]
+    from .rhythm_structure import source_features
+    t = target[rows]
+    current = value.semantic[t]
+    previous, pattern, raw = source_features(value, t, shift)
     result[rows, 0] = 1.
     result[rows, 1:17] = previous
     result[rows, 17:33] = current
-    result[rows, 33:45] = value.onset[t] - value.onset[s]
-    result[rows, 45] = np.log1p(value.onset_raw[s].mean(1))
+    result[rows, 33:45] = value.onset[t] - pattern
+    result[rows, 45] = np.log1p(raw.mean(1))
     result[rows, 46] = np.log1p(value.onset_raw[t].mean(1))
     denominator = np.linalg.norm(current, axis=1) * np.linalg.norm(previous, axis=1)
     result[rows, 47] = (current * previous).sum(1) / np.maximum(denominator, 1e-8)

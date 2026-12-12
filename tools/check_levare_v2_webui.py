@@ -46,8 +46,12 @@ def check(root):
     assert parameters == trainable == sum(p.numel() for p in model.parameters())
     assert config.family == "levare_v2" and config.intensity_policy == "rate_curve_enhanced_v1"
     assert config.levare_parallel_sweeps
+    assert config.levare_author_context
+    assert config.levare_local_norm
     old = dict(config.to_dict(), family="levare_v1", intensity_policy="rate_curve_v1")
     old.pop("levare_parallel_sweeps")
+    old.pop("levare_author_context")
+    old.pop("levare_local_norm")
     inspection = dict(valid=True, model_family="levare_v1", can_init=True, can_resume=True,
                       model_config=old, vocab_size=codec.vocab_size)
     with patch.object(api, "inspection", side_effect=lambda _: dict(inspection)):
@@ -60,6 +64,7 @@ def check(root):
             if mode == "finetune":
                 payload.update(init_checkpoint=str(parent), model_config=old, vocab_size=codec.vocab_size)
                 assert api._estimate_model(payload, mode)[2] == parameters
+                assert not api._estimate_model(payload, mode)[0].levare_local_norm
             api.start_train(handler, payload, runtime=runtime)
             args, kwargs = runtime._run_subprocess_task.call_args
             cli = train.parser().parse_args(args[1][2:])

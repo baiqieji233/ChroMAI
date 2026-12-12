@@ -72,6 +72,35 @@ assert.equal(card(levare,'Hold'),'无样本');
 assert.equal(card(levare,'多押'),'未记录');
 assert.equal(card(levare,'同向等距移动'),undefined);
 assert.match(levare.note,/分项分母不能相加/);
+const multi = view({status:'completed', result:{
+  model_family:'levare_v2', composer_v2_stage:'training',
+  composer_v2_checkpoint_validation:{...rows[1],
+    validation_group_starts:{all:{before:.51,after:.535,history_before:.49,history_after:.52,count:10}},
+    validation_group_relations:{
+    paired_sweep:{total:5,hits:0,detected:5,predicted:6},
+    moving_trill:{total:9,hits:1,detected:8,predicted:8},
+    pivot_trill:{total:0,hits:0,detected:0,predicted:1},
+  }},
+  composer_v2_training_metrics:{...training,levare_group_updates:80,levare_author_lr:.0001,
+    levare_losses:{levare_group_loss:.51}},
+}});
+assert.equal(card(multi,'双押同向位移'),'认出 5 / 5，误报 1');
+assert.equal(card(multi,'位移交互'),'认出 8 / 9，误报 0');
+assert.equal(card(multi,'轴交互'),'认出 0 / 0，误报 1');
+assert.equal(card(multi,'新增成稿记忆与动作连接学习率'),'0.00010000');
+assert.equal(card(multi,'真实起手排在其他位置前的比例（定拍前 → 定拍后）'),'51.0% → 53.5%（10 处）');
+assert.equal(card(multi,'对照 · 动作、节奏与段落位置（定拍前 → 定拍后）'),'49.0% → 52.0%');
+assert.match(multi.note,/50% 接近随机排序/);
+const generation = vm.runInNewContext(extract('composerGenerationSummary','renderTaskResults')+
+  '\ncomposerGenerationSummary',{composerFamilyLabel:()=> 'Levare v2'});
+const singleSummary = generation({kind:'composer_v2_generate', result:{composer_v2_report:{
+  levare_review:{status:'completed', accepted_transactions:1, remaining_reported_hard:2},
+  music_gap_recovery:{policy:'review_end_v1',count:1},
+  configuration_groups:{enabled:true,observable:7,recognized:6,overlapping:1,changed_after_timing:3},
+}}});
+assert.match(singleSummary,/确定拍位后有 3 组更换了候选写法/);
+assert.match(singleSummary,/2 处按当前设置仅提示的硬冲突/);
+assert.match(singleSummary,/重新选择收尾 1 次/);
 assert.equal(card(older,'验证频率'),'未记录');
 const saved = stage => view({status:'running',result:{composer_v2_training_metrics:training,
   composer_v2_stage:stage,effective_settings:{validation_every_saves:0}}});

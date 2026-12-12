@@ -82,8 +82,9 @@ def _facts(t, last, active):
 
 
 class Timeline:
-    def __init__(self, codec, clock, *, target_cursor=None):
+    def __init__(self, codec, clock, *, target_cursor=None, retain_occupation=False):
         self.codec, self.clock = codec,clock
+        self.retain_occupation = retain_occupation
         self.target_cursor = target_cursor
         self.states = []
 
@@ -104,7 +105,10 @@ class Timeline:
                                    row=tuple(_facts(second, s.last, active)))
             elif s.region != codec.ref_id:
                 if token == codec.at_id:
-                    s = s._replace(opened=i,valid=True,row=EMPTY)
+                    # While spelling the time, the last event is still the
+                    # only known clock. Keep its occupancy until the phase.
+                    row = tuple(_facts(s.second, s.last, s.active)) if self.retain_occupation else EMPTY
+                    s = s._replace(opened=i,valid=True,row=row)
                 elif i in masked:
                     s = s._replace(valid=False,row=EMPTY)
                 elif token in codec.phases and s.opened>=0:

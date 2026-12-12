@@ -1,42 +1,59 @@
-"""Replay a single FP32 decoder step with the same layers as eager inference."""
+"""Replay incremental FP32 decoding with the same layers as eager inference."""
 import json
 import threading
 
 import torch
 
+_SHORT_PREFIX = 12
+
 
 class _StepGraph:
     """The graph owns scratch space. Every branch keeps its own authoritative KV."""
 
-    def __init__(self, layers, x, condition, beats, audio, state, tile, capacity):
+    def __init__(self, layers, x, condition, beats, audio, state, tile, capacity, slots=1):
         self.layers = layers
         self.capacity = capacity
+        self.slots = slots
+        self.tail_slots = 0
         self.tail_token = None
         self.tail_length = 0
-        self.x = torch.empty_like(x)
+        self.x = x.new_zeros((1, slots, x.size(-1)))
         self.condition = torch.empty_like(condition)
-        self.beats = torch.empty_like(beats)
+        self.beats = beats.new_zeros((1, slots))
         self.mask = torch.zeros(1, capacity, dtype=torch.bool, device=x.device)
         attn = layers[0].self_attention
         self.history = x.new_zeros((len(layers), 2, 1, attn.heads, capacity, attn.dim))
-        self.audio = {'local': self.x}
+        # Scratch prefix keys may be normalized. Branch-owned storage and the
+        # appended key returned to eager fallback must always remain raw.
+        self.unit = all(layer.self_attention.normalization == 'qk_rms_v1' for layer in layers)
+        self.raw_tail = x.new_empty((len(layers), 1, attn.heads, slots, attn.dim)) if self.unit else None
+        self.audio = {'local': self.x.transpose(0, 1)}
+        self.groups = 0
+        if slots > 1:
+            # One local audio row per query. Adjacent tokens may straddle
+            # audio tiles, even when their timing is shared across candidates.
+            index = torch.arange(slots, device=x.device)
+            self.groups = index, index[:, None], torch.ones((slots, 1), dtype=torch.bool, device=x.device)
         self.memories = []
         for i, (layer, live) in enumerate(zip(layers, state['layers'])):
             memory = dict(self_kv_storage=tuple(self.history[i].unbind(0)))
+            if self.unit:
+                memory['raw_tail'] = self.raw_tail[i]
             local = layer.local_memory(audio, live)
-            memory['local_kv'] = tuple(torch.empty_like(v[tile:tile+1]) for v in local)
+            memory['local_kv'] = tuple(v.new_empty((slots, *v.shape[1:])) for v in local)
             if layer.song_attention is not None:
                 memory['song_kv'] = tuple(torch.empty_like(v) for v in layer.song_memory(audio, live))
             self.memories.append(memory)
         for name in ('local_mask', 'local_beats', 'song_mask', 'song_beats'):
             if name in audio:
                 value = audio[name]
-                self.audio[name] = torch.empty_like(value[tile:tile+1] if name.startswith('local') else value)
+                self.audio[name] = (value.new_empty((slots, *value.shape[1:])) if name.startswith('local')
+                                    else torch.empty_like(value))
         self.local_source = self.song_source = None
         self.local_mask = self.local_clock = self.song_mask = self.song_clock = None
         self.tile = None
         self._inputs(x, condition, beats, audio, state, tile)
-        self.mask[:, -1] = True
+        self.mask[:, -slots:] = True
         stream = torch.cuda.Stream(device=x.device)
         stream.wait_stream(torch.cuda.current_stream(x.device))
         with torch.cuda.stream(stream):
@@ -48,16 +65,24 @@ class _StepGraph:
             self.output = self._forward()
 
     def _inputs(self, x, condition, beats, audio, state, tile):
-        self.x.copy_(x)
+        self.x[:, :x.size(1)].copy_(x)
         self.condition.copy_(condition)
-        self.beats.copy_(beats)
+        self.beats[:, :x.size(1)].copy_(beats)
         if (self.local_source is not audio['local'] or self.tile != tile
                 or self.local_mask is not audio['local_mask'] or self.local_clock is not audio['local_beats']):
+            if self.slots > 1:
+                indices = torch.tensor((*tile, *((tile[-1],) * (self.slots-len(tile)))),
+                                       device=x.device, dtype=torch.long)
+            def read_tile(dst, src):
+                if self.slots == 1:
+                    dst.copy_(src[tile:tile+1])
+                else:
+                    torch.index_select(src, 0, indices, out=dst)
             for layer, fixed, live in zip(self.layers, self.memories, state['layers']):
                 for dst, src in zip(fixed['local_kv'], layer.local_memory(audio, live)):
-                    dst.copy_(src[tile:tile+1])
+                    read_tile(dst, src)
             for key in ('local_mask', 'local_beats'):
-                self.audio[key].copy_(audio[key][tile:tile+1])
+                read_tile(self.audio[key], audio[key])
             self.local_source, self.tile = audio['local'], tile
             self.local_mask, self.local_clock = audio['local_mask'], audio['local_beats']
         if (self.song_source is not audio['song'] or self.song_clock is not audio.get('song_beats')
@@ -75,16 +100,18 @@ class _StepGraph:
     def _forward(self):
         x = self.x
         for layer, fixed in zip(self.layers, self.memories):
-            # The last slot is always the current token. True prefix positions,
-            # including holes from masked reference views, are supplied at replay.
-            state = dict(fixed, self_kv=tuple(v[..., :-1, :] for v in fixed['self_kv_storage']))
-            x = layer(x, self.condition, self.mask, self.beats, self.audio, state=state, groups=0)
+            # The last slots hold this suffix. Prefix holes and unused suffix
+            # slots stay masked. No padding is ever appended to live history.
+            state = dict(fixed, self_kv=tuple(v[..., :-self.slots, :] for v in fixed['self_kv_storage']))
+            x = layer(x, self.condition, self.mask, self.beats, self.audio, state=state, groups=self.groups)
+        if self.unit:
+            self.history[:, 0, ..., -self.slots:, :].copy_(self.raw_tail)
         return x
 
-    def _live_storage(self, state, past):
+    def _live_storage(self, state, past, length):
         packed = state.get('packed_cuda_kv')
         first = state['layers'][0]
-        if (packed is None or packed.size(-2) <= past
+        if (packed is None or packed.size(-2) < length
                 or first['self_kv_storage'][0].data_ptr() != packed.data_ptr()):
             packed = torch.empty_like(self.history)
             for i, live in enumerate(state['layers']):
@@ -98,24 +125,32 @@ class _StepGraph:
 
     def run(self, x, condition, beats, mask, audio, state, tile):
         past = state['length']
+        count = x.size(1)
+        current = slice(self.capacity - self.slots, self.capacity - self.slots + count)
         self._inputs(x, condition, beats, audio, state, tile)
-        packed = self._live_storage(state, past)
+        packed = self._live_storage(state, past, past+count)
         # A straight continuation already has all but the last token in scratch.
         # On a branch change, prefill or rewind the branch storage is authoritative.
         continuing = (self.tail_token is not None and self.tail_token is state.get('cuda_graph_tail')
                       and self.tail_length == past)
-        begin = past - 1 if continuing else 0
-        self.history[..., begin:past, :].copy_(packed[..., begin:past, :])
+        begin = past - self.tail_slots if continuing else 0
+        if self.unit:
+            from .model import _rms_unit
+            keys = packed[:, 0, ..., begin:past, :]
+            self.history[:, 0, ..., begin:past, :].copy_(_rms_unit(keys))
+            self.history[:, 1, ..., begin:past, :].copy_(packed[:, 1, ..., begin:past, :])
+        else:
+            self.history[..., begin:past, :].copy_(packed[..., begin:past, :])
         self.mask.zero_()
         self.mask[:, :past].copy_(mask[:, :past])
-        self.mask[:, -1:].copy_(mask[:, -1:])
+        self.mask[:, current].copy_(mask[:, past:])
         self.graph.replay()
-        packed[..., past:past+1, :].copy_(self.history[..., -1:, :])
+        packed[..., past:past+count, :].copy_(self.history[..., current, :])
         self.tail_token = state['cuda_graph_tail'] = object()
-        self.tail_length = past + 1
+        self.tail_length, self.tail_slots = past + count, count
         for live in state['layers']:
-            live['self_kv'] = tuple(buf[..., :past+1, :] for buf in live['self_kv_storage'])
-        return self.output
+            live['self_kv'] = tuple(buf[..., :past+count, :] for buf in live['self_kv_storage'])
+        return self.output[:, :count]
 
 
 class _HistoryGraph:
@@ -169,6 +204,36 @@ class _HistoryGraph:
         return self.output
 
 
+class _IntentionGraph:
+    """One immutable acoustic plan, three changing inputs, no history writes."""
+    def __init__(self, model, x, beats, facts, plan, strength):
+        self.plan, self.strength = plan, strength
+        self.x, self.beats, self.facts = x.clone(), beats.clone(), facts.clone()
+        def read():
+            return model.read_intentions(self.x, self.beats, dict(intent_strength=strength, hand_timeline=self.facts),
+                                         dict(levare_plan=plan), 0)
+        stream = torch.cuda.Stream(device=x.device)
+        current = torch.cuda.current_stream(x.device)
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            reference = read()
+            read()
+        current.wait_stream(stream)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, stream=stream):
+            self.output = read()
+        self.graph.replay()
+        if not torch.allclose(reference, self.output, rtol=2e-5, atol=2e-5):
+            raise ValueError('CUDA plan read differs from the eager writer')
+
+    def run(self, x, beats, facts):
+        self.x.copy_(x)
+        self.beats.copy_(beats)
+        self.facts.copy_(facts)
+        self.graph.replay()
+        return self.output
+
+
 class CudaDecoderRuntime:
     def __init__(self, layers):
         self.layers = layers
@@ -176,12 +241,32 @@ class CudaDecoderRuntime:
 
     def reset(self):
         self.graph = self.shape = None
+        self.short_graph = self.short_shape = None
         self.owner_thread = threading.get_ident()
         self.stream = None
         self.failed = False
         self.histories = {}
+        self.intention_graph = None
         self.report = dict(requested='auto', selected='torch', precision='fp32',
                            scope='single_token_decoder_layers', captures=0, replayed_steps=0)
+
+    def intentions(self, model, x, beats, facts, plan, strength):
+        if (self.failed or self.intention_graph is False or threading.get_ident() != self.owner_thread
+                or torch.is_autocast_enabled('cuda') or self.stream != torch.cuda.current_stream(x.device)):
+            return None
+        graph = self.intention_graph
+        try:
+            if graph is None or graph.plan is not plan or graph.strength != strength:
+                self.intention_graph = None
+                with torch.cuda.device(x.device):
+                    self.intention_graph = graph = _IntentionGraph(model, x, beats, facts, plan, strength)
+            value = graph.run(x, beats, facts)
+            self.report['intention_reads'] = self.report.get('intention_reads', 0) + 1
+            return value
+        except (RuntimeError, ValueError) as exc:
+            self.intention_graph = False
+            self.report['intention_fallback'] = str(exc)
+            return None
 
     def history_step(self, module, inputs, state, start):
         if (self.failed or not state or not start or threading.get_ident() != self.owner_thread
@@ -210,30 +295,54 @@ class CudaDecoderRuntime:
             self.stream = stream
         elif self.stream != stream:
             return None
-        length = mask.size(1)
+        return self._run(x, condition, beats, mask, audio, state, groups, groups, 1)
+
+    def short_step(self, x, condition, beats, mask, audio, state, groups, tiles):
+        if (self.failed or self.short_graph is False or self.graph is None or not x.is_cuda
+                or x.dtype != torch.float32 or torch.is_autocast_enabled('cuda')
+                or not 1 < x.size(1) <= _SHORT_PREFIX or x.size(0) != 1
+                or threading.get_ident() != self.owner_thread or self.stream != torch.cuda.current_stream(x.device)
+                or not state['length'] or 'self_kv' not in state['layers'][0]
+                or len(tiles) != x.size(1) or min(tiles) < 0):
+            return None
+        return self._run(x, condition, beats, mask, audio, state, groups, tuple(tiles), _SHORT_PREFIX)
+
+    def _run(self, x, condition, beats, mask, audio, state, groups, tile, slots):
+        short = slots > 1
+        length = state['length'] + slots
         shape = (x.device, audio['local_mask'].size(1), audio['song_mask'].size(1))
-        build = self.graph is None or self.shape != shape or self.graph.capacity < length
+        graph, old_shape = (self.short_graph, self.short_shape) if short else (self.graph, self.shape)
+        build = graph is None or old_shape != shape or graph.capacity < length
         try:
             if build:
-                bucket = max(128, 1 << (length-1).bit_length())
+                bucket = max(512 if short else 128, 1 << (length-1).bit_length())
                 capacity = max(length, min(bucket, self.layers[0].cache_capacity))
-                self.graph = None
+                if short:
+                    if torch.cuda.mem_get_info(x.device)[0] < 2 * 2**30:
+                        return None
+                    self.short_graph = None
+                else:
+                    self.graph = None
                 with torch.cuda.device(x.device):
-                    graph = _StepGraph(self.layers, x, condition, beats, audio, state, groups, capacity)
+                    graph = _StepGraph(self.layers, x, condition, beats, audio, state, tile, capacity, slots)
                 # Check the first real query of each shape before enabling replay.
                 ref = x
                 ref_kv = []
                 for layer, live in zip(self.layers, state['layers']):
                     trial = dict(live)
                     ref = layer(ref, condition, mask, beats, audio, state=trial, groups=groups)
-                    ref_kv.extend(v[..., -1, :] for v in trial['self_kv'])
-                ref_kv = torch.stack(ref_kv).reshape_as(graph.history[..., -1, :])
-                self.graph, self.shape = graph, shape
-            result = self.graph.run(x, condition, beats, mask, audio, state, groups)
+                    ref_kv.extend(v[..., -x.size(1):, :] for v in trial['self_kv'])
+                ref_kv = torch.stack(ref_kv).unflatten(0, (len(self.layers), 2))
+            result = graph.run(x, condition, beats, mask, audio, state, tile)
             if build:
+                suffix = graph.history[..., -slots:, :][..., :x.size(1), :]
                 if not (torch.allclose(result, ref, rtol=2e-5, atol=2e-5)
-                        and torch.allclose(self.graph.history[..., -1, :], ref_kv, rtol=2e-5, atol=2e-5)):
+                        and torch.allclose(suffix, ref_kv, rtol=2e-5, atol=2e-5)):
                     raise ValueError('CUDA graph output differs from the eager decoder')
+                if short:
+                    self.short_graph, self.short_shape = graph, shape
+                else:
+                    self.graph, self.shape = graph, shape
                 self.report['captures'] += 1
                 self.report['selected'] = 'cuda_graph'
                 if self.report['captures'] == 1:
@@ -244,9 +353,17 @@ class CudaDecoderRuntime:
             for live in state['layers']:
                 if 'self_kv' in live:
                     live['self_kv'] = tuple(v[..., :state['length'], :] for v in live['self_kv'])
+            state.pop('cuda_graph_tail', None)
+            if short:
+                self.short_graph = False
+                self.report['short_fallback'] = str(exc)
+                return None
             self.graph, self.failed = None, True
             self.report.update(selected='torch', fallback=str(exc))
             print('composer_v2_acceleration ' + json.dumps(self.report), flush=True)
             return None
         self.report['replayed_steps'] += 1
+        if short:
+            self.report['scope'] = 'single_token_and_short_prefix_decoder_layers'
+            self.report['short_prefixes'] = self.report.get('short_prefixes', 0) + 1
         return result

@@ -187,6 +187,8 @@ def teacher_forced(args):
     from . import chart_dialect
     if config.levare_parallel_sweeps:
         options['parallel_sweeps'] = True
+    if config.levare_author_context:
+        options['author_context'] = True
     options['dialect_policy'] = contract.get('chart_dialect', chart_dialect.LEGACY_STRICT_POLICY)
     from .difficulty import FITTED_SOURCES, make_scorer, resolve_selection
     selection = resolve_selection(parent=contract, resume=True)
@@ -235,6 +237,8 @@ def teacher_forced(args):
                     ended=end == len(song.points), training=True,
                     reference_start=dataset._reference_argument(index), _prefix_end=begin)
                 batch = collate_stream([item])
+                if getattr(dataset, 'levare_stream', False):
+                    batch['levare_score_only'] = True
                 if hasattr(model, 'levare_group'):
                     batch['group_ready'] = checkpoint['configuration_groups']
                 if probe_enabled:

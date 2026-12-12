@@ -142,6 +142,9 @@ class EventGuard:
                 'SlideHeadTap':'enforce' if self.intercept_slide_head_tap else 'report',
                 'SlideTooFast':'report'})
         self.last_reason = None
+        # Enabled only for whole-draft review. Ordinary generation retains
+        # its configured accept/report policy and does no extra replay.
+        self.review_findings = None
         self._before_cache = None
         self.last_conflicts = []
         self.failure_conflicts = []
@@ -287,6 +290,11 @@ class EventGuard:
         if self.strict_inner == 'enforce':
             self.last_strict_inner = bool(after.coverage['strict_inner']['confirmed'])
         self.last_conflicts = [issue for issue in after.conflicts_detected if self.enforced(issue)]
+        if self.review_findings is not None:
+            for issue in after.conflicts_detected:
+                if issue.severity == 'hard' and not self.enforced(issue):
+                    self.review_findings.add((issue.conflict_type, round(issue.time, 7),
+                        tuple(sorted((str(note.beat), note.raw) for note in issue.notes))))
         self.failure_conflicts=(self.failure_conflicts+self.last_conflicts)[-64:]
         if self.last_conflicts:
             self.failure_trials=(self.failure_trials+[(point,list(self.last_conflicts))])[-8:]

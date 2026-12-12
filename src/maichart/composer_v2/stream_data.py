@@ -586,6 +586,7 @@ class StreamDataset(ComposerV2Dataset):
         zero_unmarked = (song.quality or {}).get('unmarked_weight') == 0
         if shortened_ids is not None or (zero_unmarked and getattr(self, 'reviewed_reference_policy', 'approved_only') == 'off'):
             reference_start=None
+            levare_reference=False
         aligned=None
         if structured and not levare:
             aligned=self._selected_reference(song,cursor) if reference_start is _SELECT_REFERENCE else reference_start
@@ -598,8 +599,14 @@ class StreamDataset(ComposerV2Dataset):
             else:
                 reference_start = self._reference_stream(song, known, cursor, prefix_end=_prefix_end)
         reference = []
+        acoustic_match = None
         if levare_reference:
-            reference = self.repeat_reference(song, known, cursor, boundary, _prefix_end)
+            if getattr(self, 'author_context', False):
+                match = self.repeat_reference(song, known, cursor, boundary, _prefix_end, with_alignment=True)
+                if match:
+                    reference, acoustic_match = match
+            else:
+                reference = self.repeat_reference(song, known, cursor, boundary, _prefix_end)
             if reference:
                 reference_start = reference[0].beat
         if not levare and reference_start is not None:
@@ -801,9 +808,17 @@ class StreamDataset(ComposerV2Dataset):
                 out[field][1:] = 0
         if 'detail' in summary:
             out['song_detail'] = torch.as_tensor(summary['detail'], dtype=torch.float32)
+        # Levare's [REF] runs on the original performance clock. A fractional
+        # shift belongs to the acoustic comparison only. Never apply it to the
+        # hand state, quality mask, exported timing or chart-history bounds.
+        music_match = aligned
+        if acoustic_match is not None and reference_ids:
+            music_match = acoustic_match[:2]
+            checked_start, checked_end = acoustic_match[2:]
+            checked_start = max(float(cursor), checked_start)
         if evidence_v2:
             from .rhythm_structure import local_evidence
-            evidence=local_evidence(self._profile(song),clocks,aligned[0] if aligned else None,
+            evidence=local_evidence(self._profile(song),clocks,music_match[0] if music_match else None,
                                     start=checked_start,end=checked_end)
             evidence[:prefix.index(codec.ref_id)]=0
             out['reference_evidence']=torch.as_tensor(evidence)
@@ -820,9 +835,9 @@ class StreamDataset(ComposerV2Dataset):
         if structured:
             from .rhythm_structure import trust_features
             out['bank_envelope']=torch.as_tensor(envelope)
-            out['reference_trust']=torch.as_tensor(trust_features(aligned[1] if aligned is not None else None))
-            out['reference_shift']=aligned[0] if aligned is not None else None
-            out['reference_score']=aligned[1] if aligned is not None else None
+            out['reference_trust']=torch.as_tensor(trust_features(music_match[1] if music_match else None))
+            out['reference_shift']=music_match[0] if music_match else None
+            out['reference_score']=music_match[1] if music_match else None
         elif getattr(self,'reference_selection','model')=='aligned':
             last=legacy_aligned if reference_start is not None else None
             out['reference_shift']=last[0] if last else None
@@ -837,8 +852,11 @@ class StreamDataset(ComposerV2Dataset):
         if self._paired_music():
             from .music_evidence import paired_music_features,entry_preview
             profile=self._profile(song)
-            paired=paired_music_features(profile,clocks,aligned[0] if aligned else None,
+            paired=paired_music_features(profile,clocks,music_match[0] if music_match else None,
                                         start=checked_start,end=checked_end)
+            if acoustic_match is not None and reference_ids:
+                out.update(reference_shift=music_match[0], reference_score=music_match[1],
+                           reference_checked_start=checked_start, reference_checked_end=checked_end)
             paired[:prefix.index(codec.ref_id)]=0
             out['paired_music_features']=torch.as_tensor(paired)
             out['entry_preview_features']=torch.as_tensor(entry_preview(profile,anchors))
@@ -848,9 +866,11 @@ class StreamDataset(ComposerV2Dataset):
         if levare or getattr(self,'hand_plan_policy','off') in MEMORY_POLICIES:
             from .hand_timeline import Timeline
             out['hand_timeline']=torch.from_numpy(Timeline(codec,song.clock,
-                target_cursor=cursor if levare else None).extend(ids))
+                target_cursor=cursor if levare else None, retain_occupation=getattr(self, 'author_context', False)).extend(ids))
         if levare:
             self.add_stream_evidence(out, song, clocks)
+            if history_exclude:
+                out['_active_carry_sources'] = active_carry_sources
         if _track_intent_overlap:
             reference_spans = []
             if aligned is not None:

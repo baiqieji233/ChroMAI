@@ -62,6 +62,11 @@ def check(root):
             if options.validation_manifest and family == 'levare_v2':
                 records = run.progress
                 assert any(row.get('validation_levare_group_mass', 0) > 0 and
+                           row['validation_group_starts']['all']['count'] > 0 and
+                           0 <= row['validation_group_starts']['all']['before'] <= 1 and
+                           0 <= row['validation_group_starts']['all']['after'] <= 1 and
+                           0 <= row['validation_group_starts']['all']['history_before'] <= 1 and
+                           0 <= row['validation_group_starts']['all']['history_after'] <= 1 and
                            sum(row['validation_group_choices']) >= row['validation_group_examples'] > 0 and
                            sum(d['hits'] for d in row['validation_group_relations'].values()) == row['validation_group_hits'] and
                            all(0 <= d['hits'] <= d['total'] for d in row['validation_group_relations'].values()) and
@@ -103,7 +108,10 @@ def check(root):
     assert inspected['training_capabilities']['levare_group_updates'] == 3
     assert inspected['config']['intensity_policy'] == 'rate_curve_enhanced_v1'
     assert inspected['training_contract']['slide_route_learning'] == 'route_mix_v1'
-    assert inspected['training_contract']['levare']['group_policy'] == 'configuration_groups_v2'
+    assert inspected['training_contract']['levare']['group_policy'] == 'configuration_groups_v3'
+    assert inspected['config']['levare_author_context'] is True
+    assert not inspected['config'].get('levare_local_norm', False)
+    assert exported['model_state_dict']['levare_group.author.weight'].count_nonzero() > 0
     assert inspected['parameter_audit']['levare_group_parameters'] > 0
     assert inspected['parameter_audit']['levare_group_base_lr'] == .0001
     assert inspected['supervision_audit']['levare_losses']['levare_group_mass'] > 0
@@ -117,10 +125,42 @@ def check(root):
     assert int(continued['model_state_dict']['levare_group.updates']) == 3
     for name, value in exported['model_state_dict'].items():
         torch.testing.assert_close(value, continued['model_state_dict'][name], rtol=0, atol=0)
+    # Recreate the immediately preceding v2 tensor contract. A v2 upgrade
+    # must not raise the LR of the already trained group reader and writer.
+    from maichart.levare.groups import AUTHOR_MODULES
+    prefixes = tuple('levare_group.' + module + '.' for module in AUTHOR_MODULES)
+    older = dict(exported['config'])
+    older.pop('levare_author_context')
+    original = {key: value for key, value in exported['model_state_dict'].items()
+                if not key.startswith(prefixes)}
+    contract = dict(exported['training_contract'])
+    contract['levare'] = dict(contract['levare'], group_policy='configuration_groups_v2',
+                               selection='levare_section_action_spans_v1')
+    contract['levare'].pop('group_base_lr')
+    prior = dict(exported, config=older, model_config=older, model_state_dict=original, training_contract=contract)
+    assert inspect_payload(prior)['can_generate']
+    legacy = root/'older_v2.pt'
+    save(legacy, prior)
+    upgrade = root/'upgrade_v2'
+    run(v2, upgrade, '--init-checkpoint', str(legacy), '--lr', '0.000005', '--max-steps', '1')
+    upgraded = read(upgrade / last.name)
+    assert inspect_payload(upgraded)['can_resume']
+    assert upgraded['training_contract']['levare']['author_base_lr'] == .0001
+    assert 'group_base_lr' not in upgraded['training_contract']['levare']
+    assert len(upgraded['optimizer_state_dict']['param_groups'][1]['params']) == sum(
+        key.startswith(prefixes) for key in upgraded['model_state_dict'])
+    resumed = run(v2, root/'resume_upgrade', '--resume', str(upgrade / last.name),
+                  '--lr', '0.000005', '--max-steps', '2')
+    assert resumed['optimizer_steps'] == 2
     fresh = root / 'fresh'
     run(v2, fresh, '--max-steps', '1', '--validation-manifest', str(fixture(root, holdout=True)),
         '--validation-max-batches', '1')
     assert inspect_payload(read(fresh / last.name))['can_resume']
+    fresh_export = read(fresh / last.name)
+    assert fresh_export['config']['levare_local_norm']
+    assert fresh_export['training_contract']['levare']['local_audio_normalization'] == 'layer_norm_v1'
+    mismatched = dict(fresh_export['config'], levare_local_norm=False)
+    assert not inspect_payload(dict(fresh_export, config=mismatched, model_config=mismatched))['valid']
     assert (fresh / last.name).read_bytes() == (fresh / best.name).read_bytes()
     assert not (fresh / last.name).samefile(fresh / best.name)
     checked = ('--validation-manifest', str(root / 'holdout.json'), '--validation-max-batches', '1')

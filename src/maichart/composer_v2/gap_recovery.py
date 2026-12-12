@@ -6,9 +6,10 @@ import numpy as np
 
 
 class MusicGapRecovery:
-    def __init__(self, song):
+    def __init__(self, song, *, end_only=False):
         self.clock = song.clock
         self.duration = song.audio.duration_sec
+        self.end_only = end_only
         self.corrections = []
         self.curve = None
         # Half-second bins must contain both audible energy and changes in the
@@ -49,9 +50,17 @@ class MusicGapRecovery:
         return self.clock.beats[i] + Fraction(str((second - self.clock.seconds[i]) * self.clock.bpms[i] / 60.))
 
     def window(self, after, proposed, end, occupied_until):
+        if self.end_only and (proposed is not None or self.curve is None):
+            return None
         onset = max(0., self.clock.at(after)) if after >= 0 else 0.
         covered = max(onset, occupied_until)
         stop = min(self.duration, self.clock.at(proposed if proposed is not None else end))
+        if self.end_only:
+            # A local edit boundary is not a proposed end of the song. Leave
+            # the same last eight seconds free as the optional EOS control.
+            if stop < self.duration - .01:
+                return None
+            stop = self.duration - 8.
         span = min(4., max(2.25, 8 * 60. / self.clock.bpm(max(0, after))))
         if stop - covered <= span:
             return None
@@ -70,6 +79,14 @@ class MusicGapRecovery:
             if deadline >= stop:
                 break
             if deadline <= right and deadline < self.duration - 2.:
+                if self.end_only:
+                    # One accent, a decaying Hold or an isolated musical
+                    # pickup is insufficient. Require independent continued
+                    # activity and predicted attacks BEYOND the retry range.
+                    more = min(stop, right)
+                    if (more < deadline + span or
+                            self._expected_onsets(more) - self._expected_onsets(deadline) < 1.):
+                        continue
                 # Following a quiet bridge or a long Hold, resample where the
                 # music resumes. Apply the same activity and density checks
                 # before the first event, where there is no previous onset.

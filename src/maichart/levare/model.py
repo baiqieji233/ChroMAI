@@ -78,7 +78,8 @@ class Levare(ComposerV2):
         if config.family == LEVARE_V2_FAMILY:
             from .groups import ConfigurationGroups, KINDS, PATHS
             from maichart.composer_v2.motion_writing import SHAPES
-            self.levare_group = ConfigurationGroups(width, parallel_sweeps=config.levare_parallel_sweeps)
+            self.levare_group = ConfigurationGroups(width, parallel_sweeps=config.levare_parallel_sweeps,
+                                                    author_context=config.levare_author_context)
             components = {f'P:{i+1}': i for i in range(8)}
             components.update({f'N:{kind}': 8+i for i, kind in enumerate(KINDS)})
             components.update({f'S:{token}': 8+len(KINDS)+PATHS.index(shape)
@@ -89,6 +90,14 @@ class Levare(ComposerV2):
             self.register_buffer('group_columns', torch.tensor([c for _, c in pairs], dtype=torch.long),
                                  persistent=False)
             self.group_tap_id = codec.ids.get('N:tap', -1)
+            if config.levare_author_context:
+                from .groups import writer_columns
+                self.register_buffer('group_write_columns', writer_columns(codec, [i for i, _ in pairs]),
+                                     persistent=False)
+                self.register_buffer('draft_roles', torch.tensor([
+                    2 if t.startswith('N:') else int(t.startswith(('P:', 'S:', 'D:', 'V:'))
+                                                      or t == '[END_DURATION]')
+                    for t in codec.tokens]), persistent=False)
         self._levare_cache = {}
 
     def _clear_inference_caches(self):
@@ -127,12 +136,20 @@ class Levare(ComposerV2):
         # the matched-position features, which otherwise give the held-out answer away.
         hidden = (torch.rand_like(raw[..., 0]) < .1) & mask if hide else torch.zeros_like(mask)
         audible = mask & ~hidden
-        vectors = self.mel(raw[..., :98]) + self.levare_evidence(raw[..., 98:])
+        acoustic = raw[..., 98:]
+        if hide and self.config.levare_author_context:
+            # A visible partner's eight band differences would otherwise
+            # reconstruct the held-out frame by subtraction.
+            witnessed = audible.gather(1, batch['levare_music_repeat'])
+            acoustic = torch.cat((acoustic[..., :4], acoustic[..., 4:] * witnessed[..., None]), -1)
+        vectors = self.mel(raw[..., :98]) + self.levare_evidence(acoustic)
         semantic = self.semantic(batch['levare_music_semantic'].float())
         vectors = vectors + semantic * batch['levare_music_semantic_mask'][..., None]
         vectors = vectors * audible[..., None]
         repeated = _gather(vectors, batch['levare_music_repeat'])
         similarity = batch['levare_music_repeat_score'] * audible
+        if hide and self.config.levare_author_context:
+            similarity = similarity * witnessed
         vectors = vectors + self.levare_repeat(vectors - repeated) * similarity[..., None]
         vectors = vectors + positions(batch['levare_music_seconds'], self.config.d_model)
         edit_rows = batch.get('levare_edit_example', ())
@@ -150,10 +167,10 @@ class Levare(ComposerV2):
         global_music = scores.masked_fill(~mask[:, None], -1.e4).softmax(-1) @ vectors
         return vectors, global_music, hidden
 
-    def _plan(self, batch, vectors, global_music, seed):
+    def _plan(self, batch, vectors, global_music, seed, *, condition=None):
         # A recurrent proposal depends on the preceding ideas and also hears the
         # rest of the song through bidirectional acoustic memory from the outset.
-        condition = self.condition_context(batch)[:, None]
+        condition = (self.condition_context(batch) if condition is None else condition)[:, None]
         global_music = self._think(global_music + condition,
             torch.ones(global_music.shape[:2], device=global_music.device, dtype=torch.bool))
         inputs = vectors + global_music.mean(1, keepdim=True) + condition
@@ -183,7 +200,10 @@ class Levare(ComposerV2):
         row = torch.arange(len(mask), device=mask.device)[:, None]
         evidence = None
         if self.config.levare_action_selection:
-            lift, occurrence, profile, durations = self.levare_selector(states, batch)
+            # Supervise the forecast *before* applying an external density.
+            # A low ceiling can otherwise suppress every section gradient.
+            predicted = self.levare_selector.sections(states, batch)
+            lift, occurrence, profile, durations = self.levare_selector(states, batch, section_prediction=predicted)
             # Compare square-root occurrence rates here and at an arbitrary
             # point of this song. This gives rare actions room while requiring
             # absolute evidence, even for a highly distinctive sound.
@@ -233,8 +253,11 @@ class Levare(ComposerV2):
             slot_scores = slot_scores.masked_fill(~nucleus(logits, slot_scores > -1.e3, top_p), -1.e4)
         slot_codes = slot_scores.argmax(-1)
         choice = self.levare_codes(slot_codes)
-        soft = slot_scores.softmax(-1).to(choice.dtype) @ self.levare_codes.weight
-        choice = choice + (soft - soft.detach())
+        if self.training:
+            # As in the local group selector, the gather already trains the
+            # selected embedding. The surrogate only trains the selector.
+            soft = slot_scores.softmax(-1).to(choice.dtype) @ self.levare_codes.weight.detach()
+            choice = choice + (soft - soft.detach())
         idea = choice + role_context
         # A second interpretation can take over when the notes actually
         # written leave a different hand occupied at this point.
@@ -250,6 +273,11 @@ class Levare(ComposerV2):
             probability = .5
             if hasattr(self, 'levare_group'):
                 probability *= max(0., 1. - self.levare_group.progress / .6)
+            editing = batch.get('levare_edit_example', ())
+            if self.config.levare_author_context and editing and editing[0]:
+                # The infill exercise shares this plan. Do not hint at the
+                # missing span through chart-derived roles or section counts.
+                probability = 0.
             guide = known.any(1, keepdim=True) & (torch.rand((len(mask), 1), device=mask.device) < probability)
             def mix(predicted, field):
                 target = F.pad(batch['levare_plan_' + field], (0, predicted.size(1) - known.size(1)))
@@ -304,6 +332,11 @@ class Levare(ComposerV2):
             plan['superseded_at'] = superseded_at
             plan['section_profile'] = profile
             plan['section_id'] = batch['levare_music_section']
+            if self.config.levare_author_context:
+                from .sections import next_section_change
+                plan['section_prediction'] = predicted
+                plan['next_section_change'] = next_section_change(profile.detach(), plan['section_id'], mask)
+                plan['repeat_score'] = batch['levare_music_repeat_score']
             plan['music_seconds'] = batch['levare_music_seconds']
             # Supervise the stated musical intention from charts. The
             # execution loss learns how to read it; it cannot quietly change
@@ -397,7 +430,11 @@ class Levare(ComposerV2):
                     rates=rates.lerp(batch['curve_section_override'][...,0],batch.get('intensity_strength',1.))
                 density = section_event_density(rates, batch['curve_widths'], batch)
             batch=dict(batch,section_density=density)
-        return self._plan(batch,music,summary,seed)
+        # The author and the global plan must see the same partial controls.
+        # Sampling the missing-control mask twice can give them different briefs.
+        if 'condition' not in cache:
+            cache['condition'] = self.condition_context(batch)
+        return self._plan(batch, music, summary, seed, condition=cache['condition'])
 
     def _read_edit(self, x, beats, context):
         # Use both neighboring retained events. Each is bidirectionally contextualized.
@@ -441,6 +478,16 @@ class Levare(ComposerV2):
 
     def read_intentions(self, x, beats, batch, cache, start):
         plan = cache['levare_plan']
+        runtime = getattr(self, '_decoder_runtime', None)
+        if (start and x.is_cuda and x.dtype == torch.float32 and x.shape[:2] == (1, 1)
+                and not self.training and not torch.is_grad_enabled() and hasattr(runtime, 'intentions')
+                and batch.get('intent_mode', 'auto') == 'auto' and batch.get('levare_review') is None
+                and 'free_phrases' not in plan and batch.get('hand_timeline') is not None):
+            begin = start - int(batch.get('hand_timeline_start', 0))
+            raw = batch['hand_timeline'][:, begin:begin+1]
+            output = runtime.intentions(self, x, beats, raw, plan, float(batch.get('intent_strength', 1.)))
+            if output is not None:
+                return output
         summary = plan['global_music']
         read = (x @ summary.transpose(1, 2) / math.sqrt(x.shape[-1])).softmax(-1) @ summary
         x = x + .25 * self.levare_global(read).tanh()
@@ -528,34 +575,76 @@ class Levare(ComposerV2):
             chunks = self._training_block(layer, chunks, masks)
         return chunks.reshape(len(events), -1, events.shape[-1])[:, :length] * valid[..., None]
 
-    def _draft_training(self, batch, plan, cache):
-        ids = batch['input_ids']
-        onset = ids.eq(self.codec.ids['[AT]']) & (ids.eq(self.codec.tgt_id).cumsum(1) > 0)
-        group = onset.cumsum(1)
+    def _pool_draft(self, ids, group, count):
+        """Bind each ordered path to its own head, then pool simultaneous atoms.
+
+        Time enters separately, via the actual beat and music. If a training
+        example moves one gesture, its old timestamp must not betray it.
+        """
+        shape = (len(ids), count + 1)
+        tokens = ids.clamp_min(0)
+        embeddings = self.embedding(tokens)
+        if self.config.levare_author_context:
+            role = self.draft_roles[tokens]
+            column = torch.arange(tokens.size(1), device=ids.device)[None]
+            atom = torch.where(role == 2, column, 0).cummax(1).values
+            # Relative order restarts for every N:. Each atom's first P:
+            # modulates its own payload, so swapping two tails is observable
+            # even when the group contains the same set of token IDs.
+            first = tokens.gather(1, (atom + 1).clamp_max(tokens.size(1)-1))
+            head = self.embedding(first)
+            embeddings = embeddings * (1. + .5 * (head * math.sqrt(head.size(-1))).tanh())
+            mass = role.ne(0) * (1. + (1. + column - atom).reciprocal())
+        else:
+            mass = (ids.ge(0) & ids.ne(self.codec.pad_id) & ids.ne(self.codec.eos_id)).float()
+        lengths = mass.new_zeros(shape).scatter_add_(1, group, mass)[:, 1:]
+        sums = embeddings.new_zeros((*shape, embeddings.size(-1)))
+        sums.scatter_add_(1, group[..., None].expand_as(embeddings), embeddings * mass[..., None])
+        return sums[:, 1:] / lengths[..., None].clamp_min(1.)
+
+    def _draft_events(self, batch):
+        """Encode exactly the complete events that review_draft would see.
+
+        Decoder input clocks are causal. At [AT] they still describe the
+        previous event. The label [END_EVENT] is aligned with the last input
+        in the current event, after its full time has been decided. Pool the
+        shifted targets, including that terminator even at a slice boundary.
+        """
+        labels = batch['labels']
+        group = labels.eq(self.codec.at_id).cumsum(1)
         count = batch.get('levare_draft_events')
         if count is None:
             count = int(group[:, -1].max())
         if not count:
-            return self.levare_review_score.weight.sum() * 0.
-        shape = (ids.size(0), count + 1)
+            return None
+        shape = (labels.size(0), count + 1)
         def collect(values):
             return values.new_zeros(shape).scatter_add(1, group, values)[:, 1:]
-        lengths = collect(ids.ne(self.codec.pad_id).float()).clamp_min(1.)
-        embeddings = self.embedding(ids)
-        event_sum = embeddings.new_zeros((*shape, embeddings.size(-1)))
-        event_sum.scatter_add_(1, group[..., None].expand_as(embeddings), embeddings * ids.ne(self.codec.pad_id)[..., None])
-        events = event_sum[:, 1:] / lengths[..., None]
-        beats = collect(batch['token_beats'] * onset)
-        valid = collect(onset.float()) > 0
-        labels = batch['labels']
+        start = batch.get('levare_draft_start', 0)
+        events = self._pool_draft(labels[:, start:], group[:, start:], count)
+        complete = labels.eq(self.codec.event_end_id)
+        beats = collect(batch['token_beats'] * complete)
+        valid = collect(complete.float()) > 0
+        return events, beats, valid, group, collect
+
+    def _draft_training(self, batch, plan, cache):
+        draft = self._draft_events(batch)
+        if draft is None:
+            return self.levare_review_score.weight.sum() * 0.
+        events, beats, valid, group, collect = draft
+        count = events.size(1)
+        ids, labels = batch['input_ids'], batch['labels']
         target_pad = (labels[..., None] == self.rim_button_ids).any(-1)
         weights = batch.get('token_weights', labels.ne(-100)).float()
-        confidence = collect(weights * target_pad) * batch.get('sample_weight', lengths.new_ones(len(ids)))[:, None]
+        sample = batch.get('sample_weight', beats.new_ones(len(ids)))
+        if 'mechanics_rows' in batch:
+            sample = sample * ~batch['mechanics_rows'].bool()
+        confidence = collect(weights * target_pad) * sample[:, None]
         eligible = (collect(target_pad.float()) == 1) & (confidence > 0) & valid
         # The retained context has no representation of the removed notes.
         # Edit logits share the read path and vocabulary with actual infilling.
-        draw = (torch.rand_like(lengths) if self.training else
-                (beats * 73.71 + group[:, :1] * 11.).cos().mul(.5).add(.5))
+        draw = (torch.rand_like(beats) if self.training else
+                (beats * 73.71).cos().mul(.5).add(.5))
         removed = (draw < .24) & eligible
         edit_rows = batch.get('levare_edit_example', ())
         # Schedule the expensive second decode once per selected batch. With
@@ -587,6 +676,15 @@ class Levare(ComposerV2):
         origin = torch.arange(count, device=ids.device)[None, :].expand_as(valid)
         other = (origin + (valid.sum(1, keepdim=True) // 2).clamp_min(1)) % valid.sum(1, keepdim=True).clamp_min(1)
         suspect = removed & eligible & _gather(eligible, other) & (_gather(pad_ids, other) != pad_ids)
+        known = eligible * confidence.clamp_max(1)
+        if self.config.levare_author_context and 'levare_material_ids' in batch:
+            # A chord, Touch or Slide can also be a mismatched transplant.
+            # Only compare two different complete supervised gestures. The
+            # original event target and the approved tap exercise stay intact.
+            material = batch['levare_material_ids']
+            known = (batch['levare_group_weight'][:, :-1] * sample[:, None]).clamp(0., 1.) * valid
+            compared = known.gt(0) & _gather(known, other).gt(0)
+            suspect = (draw < .24) & compared & (material != _gather(material, other))
         trial = torch.where(suspect[..., None], _gather(events, other), events)
         # Both views use the same beat and recording. Keep them in separate
         # batch rows so review attention cannot reveal the removed notes.
@@ -608,8 +706,7 @@ class Levare(ComposerV2):
             # restricted to the missing events, including their timing tokens.
             # Own the target, not the next padded input. A non-terminal slice
             # ends on an END_EVENT label without a corresponding input token.
-            target_group = group + labels.eq(self.codec.at_id).long()
-            missing = F.pad(removed & edit_mask, (1, 0)).gather(1, target_group)
+            missing = F.pad(removed & edit_mask, (1, 0)).gather(1, group)
             selected = (missing & labels.ne(-100) & labels.ne(self.codec.eos_id)
                         & weights.gt(0) & retained.any(1, keepdim=True))
             indices = selected.flatten().nonzero().flatten()
@@ -617,13 +714,12 @@ class Levare(ComposerV2):
                 editor, edit_cache = self._edit_prefix(batch, cache, indices, review)
                 edit_logits = self.decode(editor, edit_cache, incremental=False)
                 edit_labels = labels.flatten().index_select(0, indices)
-                event_weight = weights * batch.get('sample_weight', lengths.new_ones(len(ids)))[:, None]
+                event_weight = weights * sample[:, None]
                 edit_weight = event_weight.flatten().index_select(0, indices)
                 token_cost = F.cross_entropy(edit_logits.float(), edit_labels, reduction='none')
                 reconstruction = reconstruction + (edit_weight * token_cost).sum() / edit_weight.sum().clamp_min(1.)
         logits = self.levare_review_score(scored).squeeze(-1).float()
         cost = F.binary_cross_entropy_with_logits(logits, suspect.float(), reduction='none')
-        known = eligible * confidence.clamp_max(1)
         return reconstruction + (cost * known).sum() / known.sum().clamp_min(1)
 
     @staticmethod
@@ -661,6 +757,10 @@ class Levare(ComposerV2):
         device = self.embedding.weight.device
         lengths = torch.tensor([len(tokens) for tokens in groups], device=device)
         tokens = torch.tensor([token for event in groups for token in event], device=device)
+        if self.config.levare_author_context:
+            index = torch.arange(1, len(groups)+1, device=device)
+            group = torch.repeat_interleave(index, lengths, output_size=tokens.numel())
+            return self._pool_draft(tokens[None], group[None], len(groups))
         return F.embedding_bag(tokens, self.embedding.weight, lengths.cumsum(0) - lengths, mode='mean')[None]
 
     def _writer_pair_loss(self, batch, cache, examples):
@@ -903,7 +1003,7 @@ class Levare(ComposerV2):
             if not self.training:
                 result['levare_group_choices'] = group_output['choice']
         plan = cache['levare_plan']
-        if 'labels' not in batch:
+        if 'labels' not in batch or (not self.training and batch.get('levare_score_only')):
             return result
         if self.training and self.config.levare_action_grounding and batch.get('levare_writer_pairs'):
             result['levare_writer_pair_loss'] = self._writer_pair_loss(batch, cache, batch['levare_writer_pairs'])
@@ -917,8 +1017,9 @@ class Levare(ComposerV2):
         if self.config.levare_action_selection and 'levare_action_evidence' in batch:
             result['levare_selection_loss'] = self.levare_selector.loss(
                 plan['action_lift'], plan['action_occurrence'], batch['levare_action_evidence'],
-                batch['levare_action_observed'] & plan['mask'], weights)
-            result['levare_selection_loss'] += self.levare_selector.sections.loss(plan['section_profile'], batch, weights)
+                batch['levare_action_observed'] & plan['mask'], weights, batch.get('levare_sweep_support'))
+            result['levare_selection_loss'] += self.levare_selector.sections.loss(
+                plan.get('section_prediction', plan['section_profile']), batch, weights)
             durations = batch['levare_sustain_logtime']
             mass = (durations >= 0) * plan['mask'][..., None] * weights[:, None, None]
             cost = F.smooth_l1_loss(plan['sustain_logtime'], durations, reduction='none')
@@ -937,7 +1038,7 @@ class Levare(ComposerV2):
             # The owner sees the complete chart once; other examples learn
             # from changes inside their actual positive-weight target span.
             times = batch['levare_token_seconds']
-            target = batch['labels'].ne(-100) & batch['token_weights'].gt(0)
+            target = batch['labels'].eq(self.codec.event_end_id) & batch['token_weights'].gt(0)
             lo = times.masked_fill(~target, float('inf')).amin(1, keepdim=True)
             hi = times.masked_fill(~target, -float('inf')).amax(1, keepdim=True)
             stamps = batch['levare_plan_seconds']
@@ -1031,6 +1132,11 @@ class Levare(ComposerV2):
         scores = self.levare_review_score(context).squeeze(-1).sigmoid()
         anchor = _nearest(grid, mask, beats)
         partners = _nearest(beats, valid, grid.gather(1, repeat.gather(1, anchor)))
+        if self.config.levare_author_context:
+            similarity = batch['levare_music_repeat_score'] if shared is None else shared['repeat_score']
+            paired = ((similarity.gather(1, anchor) >= .82)
+                      & (anchor.gather(1, partners) == repeat.gather(1, anchor)))
+            partners = partners.masked_fill(~paired, -1)
         human = bool(self.levare_human_evidence)
         approval = self.levare_preference_score(context).squeeze(-1).sigmoid() if human else None
         bad = (scores + 1. - approval) / 2. if human else scores

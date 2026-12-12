@@ -269,7 +269,8 @@ def _estimate_model(payload, mode):
         if scope == 'levare_selection' and not (saved or {}).get('levare_action_grounding'):
             raise ValueError('仅训练选择器需要已有动作编码的 Levare 检查点')
         if family == LEVARE_V2_FAMILY and mode != 'resume' and scope == 'all':
-            config = replace(config, levare_parallel_sweeps=True)
+            config = replace(config, levare_parallel_sweeps=True, levare_author_context=True,
+                             levare_local_norm=mode == 'fresh' or config.levare_local_norm)
         if scope in PHRASE_SCOPES and saved is not None:
             config = replace(ComposerV2Config.from_dict(saved), levare_phrase_codes=True)
         backbone = intent_policy.fixed_backbone_options(payload, saved=saved, scope=scope, resume=mode == 'resume')

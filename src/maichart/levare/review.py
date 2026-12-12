@@ -18,6 +18,7 @@ from maichart.event_timing import EventPoint
 
 SEVERE_EDGE = 2.1
 PULSE = re.compile(r'([1-8])([bx]*)\Z')
+_SIMPLE_ROUTE = re.compile(r'([1-8][bx]*[-<>])([1-8])(\[[^\[\]]+\]b?)\Z')
 
 
 def _version(points):
@@ -48,6 +49,7 @@ def _native_replay(points, new_guard, baseline=None, *, snapshots=None, original
                 offset = 0
     if guard is None:
         guard = new_guard()
+        guard.review_findings = set()
     after = points[offset - 1].beat if offset else Fraction(-1)
     stride = max(64, (len(points) + 15) // 16)
     for index in range(offset, len(points)):
@@ -144,7 +146,10 @@ def _targets(points, seconds, conflicts, motion, prediction):
         peak = max(span, key=lambda i: priorities[i])
         priority = max(0., min(float(priorities[peak]), 1.))
         partner = int(partners[peak]) if peak < len(partners) else -1
-        if 0 <= partner < count and partner not in span and abs(seconds[peak] - seconds[partner]) >= .5:
+        # Musical resemblance alone is not a reason to rewrite a good
+        # passage. The other passage must have its own reason to be edited.
+        if (0 <= partner < min(count, len(rewrite)) and rewrite[partner] >= .8
+                and partner not in span and abs(seconds[peak] - seconds[partner]) >= .5):
             plans.append((priority + .02, tuple(sorted((*span, partner))), 'learned_pair'))
         plans.append((priority, span, 'learned'))
         index += 1
@@ -187,7 +192,41 @@ def _scopes(points, indices, end):
         yield tuple(group), left, right
 
 
-def _variants(points, indices, scopes, prediction, infill, model_attempts, reason):
+def _tail_options(points, indices, conflicts):
+    """A later hit can coincide with a required launch AND an earlier tail.
+
+    Rewriting the later head alone may then have no legal answer. Try one
+    adjacent endpoint on the *cited* earlier route. Keep the start, clock,
+    direction token, modifiers, every other atom and the entire response.
+    Unknown shapes, composite paths and non-tail interceptions abstain.
+    """
+    candidates = {str(points[i].beat): i for i in indices}
+    seen = set()
+    for (kind, _, notes), (affected, _) in conflicts.items():
+        if kind != 'miacode_TapOnSlide' or str(affected.beat) not in candidates:
+            continue
+        pads = {raw[:1] for beat, raw in notes if beat == str(affected.beat)}
+        for beat, raw in notes:
+            i = candidates.get(beat)
+            if i is None or points[i].beat >= affected.beat or (i, raw) in seen:
+                continue
+            match = _SIMPLE_ROUTE.fullmatch(raw)
+            atoms = list(explicit_note_atoms(points[i].note_text))
+            if not match or match[2] not in pads or atoms.count(raw) != 1:
+                continue
+            seen.add((i, raw))
+            child = atoms.index(raw)
+            for step in (-1, 1):
+                tail = str((int(match[2])-1+step) % 8 + 1)
+                if tail == match[1][0]:
+                    continue
+                atoms[child] = match[1] + tail + match[3]
+                trial = list(points)
+                trial[i] = EventPoint(points[i].beat, '/'.join(atoms))
+                yield trial
+
+
+def _variants(points, indices, scopes, prediction, infill, model_attempts, reason, *, conflicts=None):
     # The same bidirectional retained draft is used for each trial. Later
     # trials can choose different onsets and event counts inside the scopes.
     for attempt in range(model_attempts):
@@ -196,6 +235,9 @@ def _variants(points, indices, scopes, prediction, infill, model_attempts, reaso
             yield variant, 'model_infill'
     if reason.startswith('learned'):
         return
+    if reason == 'native_conflict' and conflicts:
+        for candidate in _tail_options(points, indices, conflicts):
+            yield candidate, 'adjacent_slide_tail'
     alternatives = [list(_tap_options(points[index])) for index in indices]
     for index, choices in zip(indices, alternatives):
         for option in choices:
@@ -256,6 +298,8 @@ def review(points, guard, *, codec, song, tempo, end_beat, new_guard, inspect, i
     prediction = inspect(points)
     report['draft_version'] = _version(points)
     report['initial_native_conflicts'] = len(native)
+    findings = current_guard.review_findings
+    report['initial_reported_hard'] = len(findings)
     report['initial_severe_frames'] = len(motion[0]) if motion is not None else None
     # The model can propose an arbitrarily long or disconnected musical span.
     # Bound actual default sampling work in units of events, including retries
@@ -298,12 +342,19 @@ def review(points, guard, *, codec, song, tempo, end_beat, new_guard, inspect, i
         old_motion = _motion(points, tempo, song, start, stop, cache)
         old_acoustic = sum(timing_evidence(points, song, left, right) for _, left, right in scopes)
         score_to_keep = _rhythm_and_gestures([points[i] for i in indices])
-        for candidate, source in _variants(points, indices, scopes, masked, infill, attempts, reason):
+        for candidate, source in _variants(points, indices, scopes, masked, infill, attempts, reason,
+                                            conflicts=native):
             key = tuple((point.beat, point.note_text) for point in candidate)
             if key in seen or len(candidate) < 2 or not retained_keys <= set(key):
                 continue
             seen.add(key)
             changed = [point for point in candidate if (point.beat, point.note_text) not in retained_keys]
+            if (reason.startswith('learned') and not prediction.get('human_preferences')
+                    and any(not any(left < point.beat < right for point in changed)
+                            for _, left, right in scopes)):
+                # An empty replacement gets neutral timing support. Do not
+                # mistake that default score for evidence to delete a passage.
+                continue
             if not reason.startswith('learned') and _rhythm_and_gestures(changed) != score_to_keep:
                 continue
             if any(not any(left < point.beat < right for _, left, right in scopes) for point in changed):
@@ -319,7 +370,9 @@ def review(points, guard, *, codec, song, tempo, end_beat, new_guard, inspect, i
                 continue
             old_steps, old_cost, old_known = old_motion or ({}, 0., False)
             steps, cost, known = trial_motion or ({}, 0., False)
-            if reason != 'native_conflict' and old_known and known and any(not any(abs(second - previous) < .016 for previous in old_steps)
+            if source == 'adjacent_slide_tail' and (not old_known or not known or cost > old_cost + .12):
+                continue
+            if (reason != 'native_conflict' or source == 'adjacent_slide_tail') and old_known and known and any(not any(abs(second - previous) < .016 for previous in old_steps)
                                            for second in steps):
                 continue
             route_win = old_known and known and (sum(old_steps.values()) - sum(steps.values()) >= .55)
@@ -342,6 +395,12 @@ def review(points, guard, *, codec, song, tempo, end_beat, new_guard, inspect, i
                 snapshots=snapshots, original=original)
             if trial_guard is None or reason == 'native_conflict' and len(trial_native) >= before_native:
                 continue
+            # A voluntary change may not create a fresh hard finding, even
+            # when the artist allows it in a first draft. Compare identities,
+            # not totals. The same native pass also sees the unchanged suffix.
+            if not trial_guard.review_findings <= findings:
+                transaction['new_hard_rejections'] = transaction.get('new_hard_rejections', 0) + 1
+                continue
             score = (before_native - len(trial_native), sum(old_steps.values()) - sum(steps.values()),
                      quality, acoustic, old_cost - cost)
             if best is None or score > best[0]:
@@ -353,7 +412,7 @@ def review(points, guard, *, codec, song, tempo, end_beat, new_guard, inspect, i
             continue
         _, candidate, trial_guard, trial_native, source, learned = best
         full_motion = _motion(candidate, tempo, song, song.clock.at(candidate[0].beat), end, cache)
-        if reason != 'native_conflict' and (full_motion is None or (motion is not None and motion[2] and full_motion[2]
+        if (reason != 'native_conflict' or source == 'adjacent_slide_tail') and (full_motion is None or (motion is not None and motion[2] and full_motion[2]
                                    and any(not any(abs(second - previous) < .016 for previous in motion[0])
                                            for second in full_motion[0]))):
             continue
@@ -361,6 +420,7 @@ def review(points, guard, *, codec, song, tempo, end_beat, new_guard, inspect, i
         changes = [dict(event_id=str(beat), before=old.get(beat), after=new.get(beat))
                    for beat in sorted(old.keys() | new.keys()) if old.get(beat) != new.get(beat)]
         points, guard, native, motion = candidate, trial_guard, trial_native, full_motion
+        findings = guard.review_findings
         seconds = [song.clock.at(point.beat) for point in points]
         prediction = inspect(points) if learned is None else learned
         bypassed_events[:] = _remaining_bypasses(bypassed_events, native)
@@ -369,6 +429,10 @@ def review(points, guard, *, codec, song, tempo, end_beat, new_guard, inspect, i
 
     report['final_version'] = _version(points)
     report['remaining_native_conflicts'] = len(native)
+    report['remaining_reported_hard'] = len(findings)
+    report['reported_hard'] = [dict(kind=kind, time_sec=second,
+        notes=[dict(beat=beat, raw=text) for beat, text in notes])
+        for kind, second, notes in sorted(findings, key=lambda row: (row[1], row[0], row[2]))]
     report['remaining_severe_frames'] = len(motion[0]) if motion is not None else None
     report['accepted_transactions'] = sum(transaction['accepted'] for transaction in report['transactions'])
     return points, guard, report

@@ -387,7 +387,9 @@ function composerV2CompletionMessage(task) {
   const references=report.rhythm_structure;
   const referenceNote=references && Number.isFinite(Number(references.context_refreshes))
     ?`，对齐参考 ${references.refreshes_with_reference}/${references.context_refreshes} 次${references.mean_reference_score!=null?`（平均可信度 ${Number(references.mean_reference_score).toFixed(2)}）`:''}`:'';
-  const gapNote=report.music_gap_recovery?`，长空白重采 ${report.music_gap_recovery.count} 次`:'';
+  const gapNote=report.music_gap_recovery?.policy === 'review_end_v1'
+    ? (report.music_gap_recovery.count ? `，提前收尾重采 ${report.music_gap_recovery.count} 次` : '')
+    : report.music_gap_recovery ? `，长空白重采 ${report.music_gap_recovery.count} 次` : '';
   const strict = report.strict_inner;
   const strictNote = strict?.status === "failed" ? "，严格内无检查未完成"
     : strict?.mode && strict.mode !== "off" ? `，严格内无确认 ${strict.confirmed} 处，待核对 ${strict.uncertain} 处` : "";
@@ -1284,9 +1286,12 @@ function composerV2TrainingView(task) {
     .sort((a,b) => Number(b.optimizer_steps || 0) - Number(a.optimizer_steps || 0))[0];
   if (modelFamily === "levare_v2" && (groupMetrics || groupValidation)) {
     const choices = groupValidation?.validation_group_choices;
+    const starts = groupValidation?.validation_group_starts?.all;
     cards.push(["配置组学习（本次训练均值）", [
       ["含有效配置组的更新步数（累计）", show(n(metrics, "levare_group_updates"), 0)],
       ["配置组当前学习率", show(n(metrics, "levare_group_lr"), 8)],
+      ...(metrics?.levare_author_lr != null
+        ? [["新增成稿记忆与动作连接学习率", show(n(metrics, "levare_author_lr"), 8)]] : []),
       ["有效监督权重", show(n(groupMetrics, "levare_group_mass"), 1)],
       ["配置组总损失", show(n(groupMetrics, "levare_group_loss"))],
       ["动作辨认损失", show(n(groupMetrics, "levare_recognition_loss"))],
@@ -1295,7 +1300,15 @@ function composerV2TrainingView(task) {
       ["写法执行损失", show(n(groupMetrics, "levare_execution_loss"))],
       ["验证配置组损失", show(n(groupValidation, "validation_levare_group_loss"))],
       ["验证有效监督权重", show(n(groupValidation, "validation_levare_group_mass"), 1)],
-      ["遮挡动作标签后辨认相符 / 可核对", groupValidation?.validation_group_examples > 0 && Number.isInteger(groupValidation.validation_group_hits)
+      ...(starts ? [["真实起手排在其他位置前的比例（定拍前 → 定拍后）",
+        starts.count && Number.isFinite(starts.before) && Number.isFinite(starts.after)
+          ? `${(100 * starts.before).toFixed(1)}% → ${(100 * starts.after).toFixed(1)}%（${starts.count} 处）`
+          : "无可比较的起手"]] : []),
+      ...(starts?.count && Number.isFinite(starts.history_before) && Number.isFinite(starts.history_after)
+        ? [["对照 · 动作、节奏与段落位置（定拍前 → 定拍后）",
+            `${(100 * starts.history_before).toFixed(1)}% → ${(100 * starts.history_after).toFixed(1)}%`]]
+        : []),
+      ["遮挡动作标签后首选相符 / 可核对", groupValidation?.validation_group_examples > 0 && Number.isInteger(groupValidation.validation_group_hits)
         ? `${groupValidation.validation_group_hits} / ${groupValidation.validation_group_examples}`
         : groupValidation?.validation_group_examples === 0 ? "无样本" : "未记录"],
       ["验证时各候选位首选次数（不采样）", choices?.some(count => count > 0)
@@ -1306,16 +1319,23 @@ function composerV2TrainingView(task) {
       const descriptions = {return_in_two:"隔一个音回到原键", ring_continuation:"沿外圈同向移动",
         turn_back:"反向折返", same_key:"连续同键", slide:"Slide", hold:"Hold", touch:"Touch",
         chord:"多押", axis_return:"跨键后回到原键", same_direction:"同向等距移动",
-        paired_sweep:"双押同向扫", counter_sweep:"双押反向扫", paired_turn:"双押双线折返",
-        anchored_sweep:"双押定点加扫" };
+        paired_sweep:"双押同向位移", counter_sweep:"双押反向位移", paired_turn:"双押双线折返",
+        anchored_sweep:"双押一侧定点", adjacent_run:"相邻键楼梯", two_key_trill:"两键交互",
+        pivot_trill:"轴交互", moving_trill:"位移交互" };
+      const simultaneous = Object.values(relations).some(row => Number.isInteger(row?.detected));
       const rows = Object.entries(descriptions).filter(([field]) => Object.hasOwn(relations,field))
         .map(([field,label]) => {
           const data = relations[field];
           const total = data?.total, hits = data?.hits;
+          if (simultaneous && Number.isInteger(data?.detected) && Number.isInteger(data?.predicted)
+              && Number.isInteger(total)) {
+            return [label, total || data.predicted
+              ? `认出 ${data.detected} / ${total}，误报 ${data.predicted - data.detected}` : "无样本"];
+          }
           return [label, total === 0 ? "无样本" : Number.isInteger(total) && total > 0
             && Number.isInteger(hits) && hits >= 0 && hits <= total ? `${hits} / ${total}` : "未记录"];
         });
-      if (rows.length) cards.push(["验证分项（首选命中 / 参考出现）", rows]);
+      if (rows.length) cards.push([simultaneous ? "验证分项（同一组可以有多种动作）" : "验证分项（首选命中 / 参考出现）", rows]);
     }
   }
   const recent = metrics?.recent_training_timing;
@@ -1437,6 +1457,7 @@ function composerV2TrainingView(task) {
     slideSteps:[...slideSteps].sort((a,b)=>a[0]-b[0]).slice(-40),spatialChecks:spatialChecks.slice(-8),
     note:'累计训练 loss 可能掩盖近期退步，请同时查看固定片段验证与非相位时序 loss。验证批数上限为 0 时，每次都检查全部可评估片段。'
       + (modelFamily === 'levare_v2' ? ' 动作辨认检查已写出的配置，遮住关系标签后，首选匹配任意一项实际关系即计一次。同一处可有多种关系，分项分母不能相加。候选位的含义随前文变化，次数不代表写法种类。' : '')
+      + (groupValidation?.validation_group_starts ? ' 起手预判比较同一片段中实际开始某个动作的位置和其他位置，打平计一半。50% 接近随机排序。上行综合音乐、构思和前文，下行只参考已写动作、节奏和段落位置。定拍后两者都知道这次落音时间。' : '')
       + (recent?.batches ? ' 最近批次的前向、反向和优化器耗时均包含对应 CUDA 流上的等待。' : '')};
 }
 
@@ -4739,7 +4760,7 @@ function updateTrainingControls() {
   if (intentNote) {
     intentNote.hidden = !levare;
     intentNote.textContent = groupFamily
-      ? "Levare v2 集成全曲构思和配置组学习。从头训练或全参数微调时会学习双押的同向扫、反向扫、折返与定点加扫。旧检查点断点续训沿用原有能力。"
+      ? "Levare v2 根据全曲、已写段落和未结束的长动作选择写法。新训练和全部参数微调会区分交互、楼梯和双押位移，结合实际速度学习连扫或逐组按。旧检查点断点续训沿用原有能力。"
       : "Levare v1 会从音乐和谱面学习全曲构思。";
   }
   for (const id of ["MusicalContext", "MusicalContextProbability", "TimingRecovery"]) {
@@ -4795,7 +4816,7 @@ function updateTrainingControls() {
     }
     const learnedHelp=element('#v2TrainFinetuneHelp');
     if (learnedHelp) learnedHelp.textContent = groupFamily
-      ? "从 Levare v1 升级请选择自动或全部参数，保存到新目录。首次升级时仅新增的配置组参数使用最高 20 倍学习率，上限 0.0002。原有参数沿用你设置的学习率。"
+      ? "从 Levare v1 或旧版 v2 升级请选择自动或全部参数，保存到新目录。首次升级时，只有新增的配置组或成稿记忆模块使用最高 20 倍学习率，上限 0.0002。已有参数沿用你设置的学习率。"
       : currentModelFamily()==='levare_v1'
       ? '先用人写的谱训练「学整段写法」。再用保存的检查点训练「听歌选写法」，教模型判断每段音乐适合怎么写。'
       : '首次在已有模型启用编排构思时，自动只训练构思模块，沿用检查点已有的音乐、写法和音频设置。';
@@ -5280,13 +5301,20 @@ function composerGenerationSummary(task) {
     const intent=report.phrase_intent;
     const activeOperations = intent?.active_operations;
     const acceptedTransactions = report.levare_review?.accepted_transactions;
+    const ending = report.music_gap_recovery?.policy === "review_end_v1" && report.music_gap_recovery.count
+      ? `后续音乐与强度曲线仍活跃，重新选择收尾 ${report.music_gap_recovery.count} 次。` : "";
+    const reportedHard = report.levare_review?.remaining_reported_hard;
+    const reports = reportedHard > 0
+      ? `草稿复核另记录 ${reportedHard} 处按当前设置仅提示的硬冲突，位置见报告。` : "";
     const reviewSummary = report.levare_review?.status === "disabled"
-      ? "草稿复核关闭；"
-      : Number.isInteger(acceptedTransactions) ? `草稿复核接受 ${acceptedTransactions} 次修改；` : "";
+      ? "草稿复核关闭。"
+      : Number.isInteger(acceptedTransactions) ? `${ending}草稿复核接受 ${acceptedTransactions} 次修改。${reports}` : "";
     const groups = report.configuration_groups;
+    const reselected = Number.isInteger(groups?.changed_after_timing)
+      ? `成稿回放时，确定拍位后有 ${groups.changed_after_timing} 组更换了候选写法。` : "";
     const groupSummary = groups?.enabled
       ? Number.isInteger(groups.observable)
-        ? `成稿回看中，${groups.observable} 组有可核对的动作特征，${groups.recognized} 组首选判断相符。${groups.overlapping} 组出现星轨交叠。`
+        ? `成稿回看中，${groups.observable} 组有可核对的动作特征，${groups.recognized} 组首选判断相符。${groups.overlapping} 组出现星轨交叠。${reselected}`
         : '配置组引导已启用。'
       : groups?.enabled === false ? '配置组引导关闭。' : '';
     const strict = report.strict_inner;

@@ -44,6 +44,64 @@ class BatchManifestTests(unittest.TestCase):
 
 
 class GenerationAccelerationTests(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
+    @torch.inference_mode()
+    def test_short_cuda_suffix_matches_eager_after_rewind_and_tile_change(self):
+        from maichart.composer_v2.cuda_decoder import CudaDecoderRuntime
+        from maichart.composer_v2.model import ComposerV2, ComposerV2Config, DecoderBlock, query_groups
+        torch.manual_seed(190)
+        cfg = ComposerV2Config(d_model=64, nhead=4, layers=2, dim_feedforward=128,
+                               max_tokens=512, music_context_policy='song_paired_v2',
+                               attention_normalization='qk_rms_v1')
+        layers = [DecoderBlock(cfg, song=bool(i)).cuda().eval() for i in range(2)]
+        runtime = CudaDecoderRuntime(layers)
+        def state():
+            return dict(length=0, layers=[{} for _ in layers])
+        arms = [(state(), state()), (state(), state())]
+        def audio():
+            return dict(local=torch.randn(3, 17, 64, device='cuda'), song=torch.randn(1, 19, 64, device='cuda'),
+                        local_beats=torch.randn(3, 17, device='cuda'), song_beats=torch.randn(1, 19, device='cuda'),
+                        local_mask=torch.rand(3, 17, device='cuda') > .2, song_mask=torch.ones(1,19,device='cuda',dtype=torch.bool))
+        memories = [audio(), audio()]
+        condition = torch.randn(1,64,device='cuda')
+        def check(branch, n, rewind=None):
+            eager, fast = arms[branch]
+            if rewind is not None:
+                for live in (eager, fast):
+                    ComposerV2.rewind_decode_cache(dict(decode_state=live),rewind+1)
+            past = eager['length']
+            x = torch.randn(1, n, 64, device='cuda')
+            times = torch.randn(1, n, device='cuda')
+            mask = torch.ones(1, past+n, device='cuda', dtype=torch.bool)
+            mask[:, 2::7] = False
+            tile = [(i+past) % 3 for i in range(n)]
+            groups = tile[0] if n == 1 else query_groups([tile], 0, x.device)
+            memory = memories[branch]
+            def run(live):
+                y = x
+                for layer, context in zip(layers,live['layers']):
+                    y = layer(y,condition,mask,times,memory,state=context,groups=groups)
+                return y
+            expected = run(eager)
+            if not past:
+                candidate = run(fast)
+            elif n == 1:
+                candidate = runtime.step(x,condition,times,mask,memory,fast,groups)
+            else:
+                candidate = runtime.short_step(x,condition,times,mask,memory,fast,groups,tile)
+            self.assertIsNotNone(candidate, runtime.report)
+            torch.testing.assert_close(candidate, expected, rtol=2.e-5, atol=2.e-5)
+            for a, b in zip(fast['layers'],eager['layers']):
+                torch.testing.assert_close(a['self_kv'], b['self_kv'], rtol=2.e-5, atol=2.e-5)
+            fast['length'] = eager['length'] = past+n
+        check(0, 5)
+        check(0, 1)
+        check(1, 5)
+        for branch, suffix, rewind in ((0, 7, None), (0, 1, None), (0, 12, None), (1, 3, None),
+                                       (1, 1, None), (0, 2, 7), (0, 5, 5), (0, 9, None), (1, 11, 4)):
+            check(branch, suffix, rewind)
+        self.assertEqual(runtime.report['short_prefixes'], 7)
+
     def test_single_and_queue_forward_fast_modes(self):
         from maichart.composer_v2.generate import parser
         from maichart.webui.composer_v2_api import prepare_generation
