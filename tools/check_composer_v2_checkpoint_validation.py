@@ -77,13 +77,24 @@ def main():
             chart = root/(kind+'.txt')
             notes = [str(index%8+1) for index in range(32)]
             if kind == 'dev': notes.reverse()
-            chart.write_text('&title='+kind+'\n&first=0\n&lv_5=12\n&inote_5=(120){4}'+','.join(notes)+',E\n', encoding='utf-8')
+            # A {224} rest advances by 4/224 = 1/56 beat before the regular taps.
+            chart.write_text('&title='+kind+'\n&first=0\n&lv_5=12\n&inote_5=(120){224},{4}'+','.join(notes)+',E\n', encoding='utf-8')
             document = dict(songs=[dict(song_id=kind, title=kind, audio_path=str(audio), maidata_path=str(chart),
                 difficulties=[dict(difficulty_index=5, level_raw='12', has_chart=True)])])
+            if kind == 'dev':
+                held_out = root/'dev_rare.txt'
+                held_out.write_text('&lv_5=12\n&inote_5=(120){576}1'+','*121+'2,E\n', encoding='utf-8')
+                document['songs'].append(dict(document['songs'][0], song_id='dev_rare', maidata_path=str(held_out)))
             (root/(kind+'.json')).write_text(json.dumps(document), encoding='utf-8')
         full, full_checks = run(root, root/'full', 6)
         _, first_checks = run(root, root/'split', 3)
         resumed, last_checks = run(root, root/'split', 6, resume=True)
+        assert resumed['codec'] == full['codec']
+        assert 'F:1/56' in full['codec']['tokens'] and 'F:121/144' not in full['codec']['tokens']
+        for folder in ('full', 'split'):
+            audit = json.loads((root/folder/'dataset_audit.json').read_text(encoding='utf-8'))
+            excluded = audit['validation']['vocabulary_exclusions']
+            assert [(Path(row['source']).name, row['first_unsupported_beat']) for row in excluded] == [('dev_rare.txt', '121/144')]
         assert [row['optimizer_steps'] for row in full_checks] == [2, 4, 6]
         assert [row['optimizer_steps'] for row in first_checks+last_checks] == [2, 4, 6]
         scores = [row['validation_loss'] for row in full_checks]

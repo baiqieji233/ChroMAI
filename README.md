@@ -18,6 +18,8 @@
 
 ## 项目文档
 
+**[Levare v2 技术路线](docs/explanations/LEVARE_V2_TECHNICAL_ROUTE_ZH.md)** · 从音乐到成谱的完整流程，涵盖配置组、局部压力与铺垫、采音衔接和乐句呼应
+
 [Levare v1 和 Composer v2 有什么区别？](docs/explanations/LEVARE_AND_COMPOSER_V2_ZH.md) · 两个模型族的共同设计、构思流程与改稿机制
 
 [Composer v2 架构说明：时间表示、训练与连续事件生成](docs/explanations/CHROMAI_COMPOSER_V2_ARCHITECTURE_AND_TIMING_ZH.md)
