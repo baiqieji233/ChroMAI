@@ -15,21 +15,23 @@ def _average(x, weight):
     return (x * weight).sum() / weight.sum().clamp_min(1.e-6)
 
 
-def validation_batch(batch, seen):
+def validation_batch(batch, seen, name='pressure'):
     """Count a whole forecast on the first *visited* slice, even in partial validation."""
-    if 'levare_pressure_chart' not in batch:
+    key = 'levare_' + name + '_chart'
+    if key not in batch:
         return batch
     batch = dict(batch)
     selected = []
-    for key in batch.pop('levare_pressure_chart'):
-        selected.append(key not in seen)
-        seen.add(key)
+    for chart in batch.pop(key):
+        selected.append(chart not in seen)
+        seen.add(chart)
+    prefix = 'levare_prep' if name == 'pressure' else 'levare_' + name
     if not any(selected):
         # The writer still reads the audio-only prediction. Skip transferring
         # and scoring the repeated chart labels on subsequent slices.
-        batch.pop('levare_prep_target', None)
+        batch.pop(prefix + '_target', None)
     elif not all(selected):
-        batch['levare_pressure_rows'] = torch.tensor(selected, dtype=torch.bool)
+        batch['levare_' + name + '_rows'] = torch.tensor(selected, dtype=torch.bool)
     return batch
 
 

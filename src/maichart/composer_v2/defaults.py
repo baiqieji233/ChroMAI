@@ -5,7 +5,7 @@ Checkpoint configuration remains authoritative for loading and exact resume.
 
 import math
 
-from maichart.levare.family import LEVARE_FAMILIES, LEVARE_V2_FAMILY, PHRASE_SCOPES
+from maichart.levare.family import LEVARE_FAMILIES, LEVARE_V2_FAMILY, MUSIC_MODULES, PHRASE_SCOPES
 
 PROFILE = 'composer_v2_phrase_music_20261109'
 DEFAULT_TEMPO_DETECTION = 'auto_local'
@@ -38,6 +38,54 @@ FUTURE_CONFIGURATION_CHOICES = ('auto', 'off', 'ordered_future_v1', 'audio_writi
 FUTURE_CONFIGURATION_WEIGHT = .05
 FUTURE_CONFIGURATION_TRAIN_VIEW_FRACTION = .25
 FINETUNE_SCOPE_CHOICES = ('auto', 'all', 'music_reading', 'intent_only', 'levare_selection', *PHRASE_SCOPES)
+
+
+def resolve_music_learning(requested, family, mode, saved, scope, field):
+    """Existing checkpoints acquire no new feedback without an explicit upgrade."""
+    label = MUSIC_MODULES[field.removeprefix('levare_')]
+    if field == 'levare_phrasing' and requested == 'interval':
+        requested = 'on'
+    if field == 'levare_interval':
+        requested = {'interval': 'on', 'on': 'off'}.get(requested, requested)
+    if field == 'levare_reprise' and requested in ('motion', 'rhythm', 'full', 'paired'):
+        requested = 'on'
+    if field == 'levare_motion_reprise':
+        requested = {'motion': 'on', 'full': 'on', 'paired': 'on', 'rhythm': 'off', 'on': 'off'}.get(requested, requested)
+    if requested not in ('auto', 'on', 'off'):
+        raise ValueError(f'未知的{label}选项')
+    inherited = (saved or {}).get(field, False)
+    enabled = inherited if requested == 'auto' else requested == 'on'
+    if enabled and family != LEVARE_V2_FAMILY:
+        raise ValueError(f'{label}仅用于 Levare v2')
+    if mode == 'resume' and enabled != inherited:
+        raise ValueError(f'断点续训须沿用原{label}设置。升级请在新目录微调。')
+    if inherited and not enabled:
+        raise ValueError(f'已有{label}权重须保留。')
+    if enabled and not inherited and scope != 'all':
+        raise ValueError(f'首次启用{label}时请将微调范围设为「全部参数」。')
+    return enabled
+
+
+def music_learning_options(values, family, mode, saved, scope):
+    """Each enhanced reader is selected with its base reader."""
+    sources = {'levare_motion_reprise': 'levare_reprise', 'levare_interval': 'levare_phrasing'}
+    result = {key: resolve_music_learning(values.get(sources.get(key, key), 'auto'),
+                                           family, mode, saved, scope, key)
+              for key in ('levare_reprise', 'levare_phrasing', *sources)}
+    # Joint readers always included temporal recall. It can now be trained
+    # without running the dense acoustic forecast, on the same event clock.
+    previous = dict(saved or {})
+    if previous.get('levare_reprise') and previous.get('levare_interval'):
+        previous['levare_response'] = True
+    option = values.get('levare_reprise', 'auto')
+    request = 'auto' if option == 'auto' else 'off'
+    if option in ('rhythm', 'full', 'paired') or result['levare_interval'] and result['levare_reprise']:
+        request = 'on'
+    result['levare_response'] = resolve_music_learning(request, family, mode, previous, scope, 'levare_response')
+    pairs = 'auto' if option == 'auto' else 'on' if option == 'paired' else 'off'
+    result['levare_partner'] = resolve_music_learning(pairs, family, mode, previous, scope, 'levare_partner')
+    result['levare_alignment'] = resolve_music_learning(pairs, family, mode, previous, scope, 'levare_alignment')
+    return result
 
 
 def resolve_preparation(requested, family, mode, saved, scope):

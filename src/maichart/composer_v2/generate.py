@@ -83,6 +83,8 @@ def parser():
     from .self_refine import SELF_REFINE_POLICIES
     result.add_argument('--self-refine',choices=SELF_REFINE_POLICIES,default=GENERATION_DEFAULTS['self_refine'],
         help='Experimental post-generation worst-span resampling under full suffix EventGuard check')
+    result.add_argument('--levare-pace-review', action='store_true',
+        help='Levare v2 only. Reconsider a surprising opening when sustained tapping strongly contradicts the music forecast.')
     result.add_argument('--no-levare-review', dest='levare_review', action='store_false',
         help='Keep the first draft from a Levare checkpoint for comparison')
     result.add_argument('--candidates', type=int, choices=(1, 2, 4), default=GENERATION_DEFAULTS['candidates'])
@@ -149,12 +151,14 @@ def _choice_ids(device, choices):
     return torch.tensor(choices, dtype=torch.long, device=device)
 
 
-def _sample(logits, allowed, generator, temperature, top_p):
+def _sample(logits, allowed, generator, temperature, top_p, *, virtual_stop=None):
     allowed = tuple(sorted(set(allowed)))
     if not allowed:
         raise ValueError('Component grammar has no legal continuation')
     if len(allowed) == 1:
         return allowed[0]
+    virtual_index = allowed.index(virtual_stop) if virtual_stop is not None and virtual_stop in allowed else None
+    sole_digit = allowed[1 - virtual_index] if virtual_index is not None and len(allowed) == 2 else None
     allowed = _choice_ids(logits.device, allowed)
     values = logits.index_select(0,allowed).float()
     valid = torch.isfinite(values).all()
@@ -175,14 +179,26 @@ def _sample(logits, allowed, generator, temperature, top_p):
     probabilities, order = torch.sort(probabilities, descending=True)
     keep = probabilities.cumsum(-1) - probabilities < top_p
     probabilities = probabilities * keep
+    if virtual_index is not None and not values.is_cuda and not bool(keep[order == virtual_index].item()):
+        # A pruned virtual close must not advance the CPU RNG by one more
+        # category on every ordinary multi-digit beat. The last weight is
+        # zero and the indices in order still refer to the full vocabulary.
+        if len(probabilities) == 2:
+            return int(allowed[order[0]])
+        probabilities = probabilities[:-1]
     probabilities = probabilities / probabilities.sum()
     selected = torch.multinomial(probabilities, 1, generator=generator)
     token = allowed.gather(0, order.gather(0, selected))
     if values.is_cuda:
+        if sole_digit is not None:
+            # Preserve the forced-digit marker in the existing readback.
+            token = torch.where((order[1] == virtual_index) & ~keep[1], -2, token)
         token = torch.where(valid, token, -1)
     result = int(token.item())
     if values.is_cuda and result < 0:
         cuda_generator.set_offset(rng_offset)
+        if result == -2:
+            return sole_digit
         raise ValueError('Nonfinite component logits')
     return result
 
@@ -431,6 +447,11 @@ def _sampling_policy(args):
 
 
 def validate_intent_options(args, inspected):
+    if getattr(args, 'levare_pace_review', False):
+        if not inspected.get('generation_capabilities', {}).get('levare_pace_review'):
+            raise ValueError('复核持续过密需要已训练局部压力与强化曲线的 Levare v2 检查点')
+        if getattr(args, 'intent_mode', 'auto') == 'off' or not getattr(args, 'intent_strength', 1.):
+            raise ValueError('复核持续过密需要启用配置组构思')
     temperature, top_p = getattr(args, 'intent_temperature', None), getattr(args, 'intent_top_p', None)
     if temperature is not None or top_p is not None:
         from maichart.levare.phrase_codes import validate_sampling

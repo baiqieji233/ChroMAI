@@ -44,6 +44,31 @@ def next_section_change(profile, sections, valid):
     return profile.gather(1, source[..., None].expand_as(profile)) - profile
 
 
+def section_edges(batch):
+    """Device-side offsets into consecutive sections, ignoring batch padding.
+
+    Acoustic section IDs are validated as 0, 0, ..., 1, ..., and the valid
+    music is a left-aligned prefix. Integer counts cannot lose a landmark
+    to reduced-precision rounding or to the order of a CUDA reduction.
+    """
+    ids = batch['levare_music_section']
+    counts = torch.zeros_like(ids).scatter_add_(1, ids, batch['levare_music_mask'].long())
+    return F.pad(counts.cumsum(1), (1, 0))
+
+
+def ordered_section_sum(values, edges):
+    """Accumulate a small musical profile in time order, then take differences.
+
+    Only the 32 planner channels (or fewer) use the wider accumulator. Near
+    the end of a song the difference of two large prefix sums can describe
+    a single short section. No sample, learnable layer or boundary changes.
+    """
+    precision = torch.float64 if values.device.type in ('cpu', 'cuda') else torch.float32
+    integral = F.pad(values.cumsum(1, dtype=precision), (0, 0, 1, 0))
+    at = edges[..., None].expand(-1, -1, values.size(-1))
+    return integral.gather(1, at).diff(dim=1).float()
+
+
 def _section_means(values, widths, batch):
     """Integrate each channel over the actual acoustic section boundaries."""
     grid = batch['levare_music_seconds']
@@ -58,8 +83,15 @@ def _section_means(values, widths, batch):
     integral = F.pad((values * widths[..., None]).cumsum(1), (0, 0, 1, 0))
     mass = integral.gather(1, cells) + (time - cell * step)[..., None] * values.gather(1, cells)
     groups = ids[..., None].expand(-1, -1, values.size(-1))
-    counts = mass.new_zeros(groups.shape).scatter_add(1, groups, mass.diff(dim=1))
-    seconds = torch.zeros_like(grid).scatter_add(1, ids, time.diff(dim=1))
+    edges = batch.get('levare_section_edges')
+    if edges is not None:
+        # The mass is already integrated. Subtract it once at each real
+        # boundary, with no intermediate sums over landmark fragments.
+        counts = mass.gather(1, edges[..., None].expand(-1, -1, mass.size(-1))).diff(dim=1)
+        seconds = time.gather(1, edges).diff(dim=1)
+    else:
+        counts = mass.new_zeros(groups.shape).scatter_add(1, groups, mass.diff(dim=1))
+        seconds = torch.zeros_like(grid).scatter_add(1, ids, time.diff(dim=1))
     return (counts / seconds.clamp_min(1e-6)[..., None]).gather(1, groups)
 
 
@@ -95,14 +127,20 @@ class SectionIntent(nn.Module):
         valid = batch['levare_music_mask']
         # A fixed storage capacity avoids a device-to-host sync. Valid section
         # IDs are contiguous even when the last song in a batch is padded.
-        counts = states.new_zeros(states.shape[:2]).scatter_add(1, ids, valid.to(states.dtype))
-        total = states.new_zeros(states.shape).scatter_add(1, ids[..., None].expand_as(states), states * valid[..., None])
+        edges = batch.get('levare_section_edges')
+        if edges is not None:
+            counts = edges.diff(dim=1)
+            total = ordered_section_sum(states, edges)
+        else:
+            counts = states.new_zeros(states.shape[:2]).scatter_add(1, ids, valid.to(states.dtype))
+            total = states.new_zeros(states.shape).scatter_add(1, ids[..., None].expand_as(states), states * valid[..., None])
         mean = total / counts.clamp_min(1)[..., None]
         whole = total.sum(1, keepdim=True) / counts.sum(1)[:, None, None].clamp_min(1)
         prev = torch.cat((mean[:, :1], mean[:, :-1]), 1)
         after = torch.cat((mean[:, 1:], mean[:, -1:]), 1)
         has_next = F.pad(counts[:, 1:] > 0, (0, 1))
-        profile = self.profile(torch.cat((mean, mean - whole, mean - prev, (after - mean)*has_next[..., None]), -1))
+        features = torch.cat((mean, mean - whole, mean - prev, (after - mean)*has_next[..., None]), -1)
+        profile = self.profile(features.to(states.dtype))
         return profile.gather(1, ids[..., None].expand(-1, -1, len(PROFILE)))
 
     @staticmethod

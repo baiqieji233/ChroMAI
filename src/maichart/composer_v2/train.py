@@ -18,7 +18,7 @@ import torch
 from torch.utils.data import DataLoader
 from maichart.levare.family import (
     CONTINUOUS_FAMILIES, GROUP_LOSSES, LEVARE_FAMILIES, LEVARE_V1_FAMILY, LEVARE_V2_FAMILY,
-    PHRASE_SCOPES, PHRASE_WRITER, PHRASE_SELECTOR,
+    PHRASE_SCOPES, PHRASE_WRITER, PHRASE_SELECTOR, MUSIC_MODULES, music_policies,
 )
 from .batching import compatible_contract
 from .checkpoint import FAMILY,SCHEMA,read,save,save_epoch_snapshot,inspect_payload,copy_checkpoint
@@ -48,6 +48,10 @@ def parser():
     result.add_argument('--levare-preferences', help='Reviewed candidate comparison file for Levare training')
     result.add_argument('--levare-preparation', choices=('auto', 'on', 'off'), default='auto',
                         help='Levare v2 局部压力与铺垫学习。自动在新训练启用，微调和续训继承。')
+    result.add_argument('--levare-reprise', choices=('auto', 'on', 'motion', 'rhythm', 'full', 'paired', 'off'), default='auto',
+                        help='Levare v2 乐句呼应。on 学习键型与星轨，motion 加走向，rhythm 加节奏时长，full 两者都加，paired 再学整组走向与双押配对。')
+    result.add_argument('--levare-phrasing', choices=('auto', 'on', 'interval', 'off'), default='auto',
+                        help='Levare v2 从音乐学习落音、起滑、到尾、松手和留白。interval 还预判下一次落音间隔。')
     result.add_argument("--manifest",required=True)
     result.add_argument("--validation-manifest")
     result.add_argument('--validation-every-saves', type=int,
@@ -430,6 +434,30 @@ def _validate(model,loader,device,precision,maximum):
     curve_numerator=torch.zeros((),device=device)
     phrase_totals = torch.zeros(3, device=device) if free_phrases else None
     has_groups = hasattr(model, 'levare_group')
+    continuity_totals = None
+    reprise_totals = motion_totals = time_support = partner_totals = alignment_totals = None
+    if getattr(model.config, 'levare_reprise', False):
+        from maichart.levare import reprise as reprise_metrics
+        reprise_totals = torch.zeros(4, device=device)
+        if getattr(model.config, 'levare_motion_reprise', False):
+            motion_totals = torch.zeros(4, device=device)
+        if getattr(model.config, 'levare_response', False):
+            from maichart.levare import responses as response_metrics
+            time_support = torch.zeros(4, dtype=torch.long, device=device)
+        if getattr(model.config, 'levare_partner', False):
+            partner_totals = torch.zeros(4, device=device)
+        if getattr(model.config, 'levare_alignment', False):
+            alignment_totals = torch.zeros(4, device=device)
+    phrasing_totals = None
+    interval_totals = None
+    if getattr(model.config, 'levare_interval', False):
+        from maichart.levare import intervals as interval_metrics
+        interval_totals = torch.zeros(5, device=device)
+    if getattr(model.config, 'levare_phrasing', False):
+        from maichart.levare import phrasing as phrasing_metrics
+        from maichart.levare.preparation import validation_batch
+        phrasing_totals = torch.zeros((3, phrasing_metrics.PERFORMANCE), device=device)
+        phrasing_seen = set()
     pressure_totals = None
     if getattr(model.config, 'levare_preparation', False):
         from maichart.levare.preparation import validation_batch, validation_summary
@@ -476,6 +504,16 @@ def _validate(model,loader,device,precision,maximum):
                 _select_loss_positions(batch)
             if pressure_totals is not None:
                 batch = validation_batch(batch, pressure_seen)
+            if phrasing_totals is not None:
+                batch = validation_batch(batch, phrasing_seen, 'pulse')
+            # Held-out pattern labels stay outside the model. The scorer
+            # reuses the same logits, including compact validation batches.
+            locations = None
+            if 'levare_validation_marks' in batch:
+                from maichart.levare import continuity
+                batch = dict(batch)
+                marks = batch.pop('levare_validation_marks')
+                locations = continuity.locate(batch, marks, model.codec, device)
             batch=_device_batch(batch,device)
             if getattr(model.config, 'family', None) in LEVARE_FAMILIES and not free_phrases:
                 batch['levare_score_only'] = True
@@ -491,8 +529,25 @@ def _validate(model,loader,device,precision,maximum):
                     del cache
                 loss,metrics=model.loss(output,batch)
             finite=finite&torch.isfinite(loss)
+            if locations is not None:
+                measured = continuity.totals(batch, output['logits'], locations)
+                continuity_totals = measured if continuity_totals is None else continuity_totals + measured
             if pressure_totals is not None and 'levare_pressure_stats' in output:
                 pressure_totals += output['levare_pressure_stats']
+            if reprise_totals is not None and 'levare_reprise_bias' in output:
+                reprise_totals += reprise_metrics.validation_totals(model, batch, output)
+            if motion_totals is not None and 'levare_motion_bias' in output:
+                motion_totals += reprise_metrics.validation_totals(model, batch, output, motion=True)
+                if partner_totals is not None and 'levare_partner' in batch:
+                    partner_totals += reprise_metrics.validation_totals(model, batch, output, motion=True, partner=True)
+                    if alignment_totals is not None:
+                        alignment_totals += reprise_metrics.validation_totals(model, batch, output, motion=True, alignment=True)
+            if time_support is not None and 'levare_response' in batch:
+                time_support += response_metrics.validation_counts(model, batch)
+            if phrasing_totals is not None and 'levare_phrasing_stats' in output:
+                phrasing_totals += output['levare_phrasing_stats']
+            if interval_totals is not None and 'levare_interval_stats' in output:
+                interval_totals += output['levare_interval_stats']
             if has_groups and 'levare_group_mass' in metrics:
                 recognized += model.levare_group.validation_counts(
                     batch, output['levare_group_choices'], breakdown=True, multilabel=multilabel)
@@ -570,8 +625,26 @@ def _validate(model,loader,device,precision,maximum):
             model.validation_intent_metrics['validation_group_starts'] = rank_values
         model.validation_intent_metrics.update(validation_group_hits=hits, validation_group_examples=eligible,
                                                validation_group_choices=detail[-CHOICES:], validation_group_relations=breakdown)
+        if continuity_totals is not None:
+            model.validation_intent_metrics['validation_continuity'] = continuity.summary(continuity_totals)
         if pressure_totals is not None:
             model.validation_intent_metrics.update(validation_summary(pressure_totals))
+        if reprise_totals is not None:
+            model.validation_intent_metrics.update(reprise_metrics.validation_summary(reprise_totals))
+        if motion_totals is not None:
+            model.validation_intent_metrics.update(reprise_metrics.validation_summary(motion_totals, motion=True))
+        if partner_totals is not None:
+            model.validation_intent_metrics.update(reprise_metrics.validation_summary(partner_totals, partner=True))
+        if alignment_totals is not None:
+            model.validation_intent_metrics.update(reprise_metrics.validation_summary(alignment_totals, alignment=True))
+        if time_support is not None:
+            fractions, recalled, durations, suggested = time_support.tolist()
+            model.validation_intent_metrics['validation_time_reprise'] = dict(
+                phases=fractions, phase_support=recalled, durations=durations, duration_support=suggested)
+        if phrasing_totals is not None:
+            model.validation_intent_metrics.update(phrasing_metrics.validation_summary(phrasing_totals))
+        if interval_totals is not None:
+            model.validation_intent_metrics.update(interval_metrics.validation_summary(interval_totals))
         model.validation_intent_metrics['validation_levare_group_mass'] = supervised
         model.validation_intent_metrics.update({
             'validation_' + key: value / supervised if supervised else None
@@ -990,7 +1063,9 @@ def _train(args):
     if audio_block_migration and (args.resume or directory == source_directory or any(p.exists() for p in artifacts)):
         raise ValueError('Changing local audio sharing requires init-checkpoint in a new directory')
     config=ComposerV2Config.from_dict({key:getattr(args,key) for key in ("d_model","layers","nhead","dim_feedforward","dropout","window_beats","history_beats","future_beats","ticks_per_beat","max_tokens","audio_backend","mert_model","condition_policy","sequence_policy","refresh_events","onset_readout_policy","structure_policy","intensity_policy","audio_layers","song_layers","music_context_policy","local_audio_block_beats","attention_normalization","future_configuration_policy","future_configuration_weight","spatial_policy","intent_policy","hand_plan_policy")})
-    from .defaults import resolve_preparation
+    from .defaults import resolve_preparation, music_learning_options
+    music_options = music_learning_options(vars(args), family, mode, parent_model, args.finetune_scope)
+    phrasing = music_options['levare_phrasing']
     preparation = resolve_preparation(getattr(args, 'levare_preparation', 'auto'), family,
                                       mode, parent_model, args.finetune_scope)
     if family in LEVARE_FAMILIES:
@@ -1005,6 +1080,7 @@ def _train(args):
         config = ComposerV2Config.from_dict(dict(config.to_dict(), family=family, levare_action_grounding=grounded,
             levare_action_selection=selection, levare_phrase_codes=phrase_training or parent_model.get('levare_phrase_codes', False),
             levare_parallel_sweeps=parallel_sweeps, levare_author_context=author_context, levare_preparation=preparation,
+            **music_options,
             # A pretrained decoder expects the exact scale it learned.
             levare_local_norm=parent_model.get('levare_local_norm', False) if parent else author_context))
     parent_config = ComposerV2Config.from_dict(parent.get('model_config') or parent.get('config')).to_dict() if parent else None
@@ -1016,6 +1092,12 @@ def _train(args):
     author_migration = bool(parent and config.levare_author_context and not parent_config.get('levare_author_context'))
     if author_migration:
         comparable_config.pop('levare_author_context')
+    new_music_modules = [name for name in MUSIC_MODULES if parent
+                         and comparable_config.get('levare_' + name) and not parent_config.get('levare_' + name)]
+    for name in new_music_modules:
+        comparable_config.pop('levare_' + name)
+        if not args.init_checkpoint or directory == source_directory or any(p.exists() for p in artifacts):
+            raise ValueError('首次启用乐句呼应或采音与动作衔接请在新目录微调，保留原检查点。')
     preparation_migration = bool(parent and preparation and not parent_config.get('levare_preparation'))
     if preparation_migration:
         comparable_config.pop('levare_preparation')
@@ -1274,6 +1356,26 @@ def _train(args):
                                       group_horizon=group_horizon)
             if config.levare_local_norm:
                 contract['levare']['local_audio_normalization'] = 'layer_norm_v1'
+            if any(music_options.values()):
+                for name, policy in music_policies().items():
+                    if getattr(config, 'levare_' + name):
+                        contract['levare'][name] = policy
+            # A small backbone LR during post-training would barely move a
+            # zero-initialized music readout. Only accelerate added modules;
+            # an exact resume must restore the same optimizer partition.
+            if args.resume and config.levare_response and 'levare_response' not in parent_model:
+                # Old joint checkpoints added the same four gains implicitly.
+                # Normalize their optimizer split so a second resume also agrees.
+                old = parent_contract['levare']
+                rate = old.get('interval_base_lr') or old.get('reprise_base_lr')
+                if rate is not None:
+                    old.setdefault('response_base_lr', rate)
+            for name in MUSIC_MODULES:
+                key = name + '_base_lr'
+                if name in new_music_modules and not group_migration and args.lr < .0002:
+                    contract['levare'][key] = min(.0002, 20 * args.lr)
+                if args.resume and key in parent_contract['levare']:
+                    contract['levare'][key] = parent_contract['levare'][key]
             if preparation:
                 from maichart.levare.pressure import POLICY, VERSION
                 contract['levare'].update(architecture=4, preparation=POLICY, pressure_teacher=VERSION)
@@ -1350,6 +1452,10 @@ def _train(args):
         if parallel_migration and not group_migration:
             from maichart.levare.groups import expand_group_weights
             parent_state = expand_group_weights(parent_state, model)
+        if not group_migration:
+            for name in new_music_modules:
+                parent_state = {**parent_state, **{'levare_group.' + name + '.' + k: value
+                                for k, value in getattr(model.levare_group, name).state_dict().items()}}
         if preparation_migration and not group_migration:
             parent_state = {**parent_state, **{'levare_group.preparation.' + k: value
                             for k, value in model.levare_group.preparation.state_dict().items()}}
@@ -1474,25 +1580,31 @@ def _train(args):
     group_lr = contract.get('levare', {}).get('group_base_lr')
     author_lr = contract.get('levare', {}).get('author_base_lr')
     prep_lr = contract.get('levare', {}).get('preparation_base_lr')
+    music_rates = {k: rate for k in MUSIC_MODULES
+                   if (rate := contract.get('levare', {}).get(k + '_base_lr')) is not None}
     if group_lr is not None:
         backbone = [p for name, p in zip(trainable_names, trainable_parameters, strict=True)
                     if not name.startswith('levare_group.')]
         group_params = [p for p in model.levare_group.parameters() if p.requires_grad]
         optimizer_parameters = [dict(params=backbone), dict(params=group_params, base_lr=group_lr)]
         parameter_audit['levare_group_base_lr'] = group_lr
-    elif author_lr is not None or prep_lr is not None:
+    elif author_lr is not None or prep_lr is not None or music_rates:
         from maichart.levare.groups import AUTHOR_MODULES
         modules = (AUTHOR_MODULES if author_lr is not None else ()) + (('preparation',) if prep_lr is not None else ())
+        modules += tuple(music_rates)
         prefixes = tuple('levare_group.' + name + '.' for name in modules)
         existing, added = [], []
         for name, param in zip(trainable_names, trainable_parameters, strict=True):
             (added if name.startswith(prefixes) else existing).append(param)
-        optimizer_parameters = [dict(params=existing), dict(params=added, base_lr=author_lr or prep_lr)]
+        added_lr = author_lr or prep_lr or next(iter(music_rates.values()))
+        optimizer_parameters = [dict(params=existing), dict(params=added, base_lr=added_lr)]
         if author_lr is not None:
             parameter_audit.update(levare_author_base_lr=author_lr, levare_author_parameters=sum(
                 p.numel() for name, p in model.levare_group.named_parameters() if name.split('.')[0] in AUTHOR_MODULES))
         if prep_lr is not None:
             parameter_audit.update(levare_preparation_base_lr=prep_lr)
+        for name, rate in music_rates.items():
+            parameter_audit['levare_' + name + '_base_lr'] = rate
     else:
         optimizer_parameters = trainable_parameters
     optimizer=torch.optim.AdamW(optimizer_parameters,lr=args.lr,weight_decay=.01)
@@ -1543,6 +1655,11 @@ def _train(args):
             pressure_index = len(levare_names)
             levare_names += ('levare_pressure_mass', 'levare_pressure_loss',
                              'levare_anticipation_loss', 'levare_preparation_loss')
+        if phrasing:
+            pulse_index = len(levare_names)
+            levare_names += ('levare_phrasing_mass', 'levare_phrasing_loss')
+        if config.levare_interval:
+            levare_names += ('levare_interval_loss',)
     levare_totals = torch.zeros((2, len(levare_names)), device=device) if family in LEVARE_FAMILIES else None
     levare_pending = torch.zeros_like(levare_totals) if levare_totals is not None else None
     if levare_pending is not None:
@@ -1558,6 +1675,14 @@ def _train(args):
             extra['levare_losses'] = {name: sums[i] / counts[i] for i, name in enumerate(levare_names) if counts[i]}
             if family == LEVARE_V2_FAMILY:
                 extra['levare_group_updates'] = int(model.levare_group.updates)
+                if phrasing:
+                    extra['levare_phrasing_updates'] = int(model.levare_group.phrasing.updates)
+                    if 'phrasing' in music_rates:
+                        extra['levare_phrasing_lr'] = optimizer.param_groups[-1]['lr']
+                if music_rates.keys() - {'interval', 'phrasing'}:
+                    extra['levare_reprise_lr'] = optimizer.param_groups[-1]['lr']
+                if 'interval' in music_rates:
+                    extra['levare_interval_lr'] = optimizer.param_groups[-1]['lr']
                 extra['levare_group_lr'] = optimizer.param_groups[1 if group_lr is not None else 0]['lr'] if train_groups else 0.
                 if author_lr is not None:
                     extra['levare_author_lr'] = optimizer.param_groups[-1]['lr']
@@ -1789,6 +1914,8 @@ def _train(args):
                             model.levare_group.updates.add_(levare_pending[0, group_mass_index] > 0)
                             if preparation:
                                 model.levare_group.preparation.updates.add_(levare_pending[0, pressure_index] > 0)
+                            if phrasing:
+                                model.levare_group.phrasing.updates.add_(levare_pending[0, pulse_index] > 0)
                         levare_totals += levare_pending
                         if pending_human:
                             model.levare_human_evidence.fill_(True)

@@ -192,6 +192,125 @@ def check(root):
     run(v2, root/'continued_prep', '--resume', str(prep / last.name), '--lr', '0.000005', '--max-steps', '3')
     continued = read(root/'continued_prep'/last.name)
     assert continued['supervision_audit']['levare_preparation_updates'] == 3
+    # A silent fixture cannot supply a musical contrast. Register the new
+    # path on explicit opt-in without claiming any learned influence.
+    echo = root / 'add_reprise'
+    run(v2, echo, '--init-checkpoint', str(fresh / inference.name), '--levare-reprise', 'on',
+        '--levare-phrasing', 'on', '--lr', '0.00001', '--max-steps', '1',
+        '--validation-manifest', str(root / 'holdout.json'), '--validation-max-batches', '1')
+    migrated = read(echo / last.name)
+    for key in ('reprise_base_lr', 'phrasing_base_lr'):
+        assert migrated['training_contract']['levare'][key] == .0002
+        assert migrated['parameter_audit']['levare_' + key] == .0002
+    inspected = inspect_payload(migrated)
+    assert inspected['can_resume'] and inspected['training_capabilities']['levare_reprise']
+    assert inspected['generation_capabilities']['levare_phrasing']
+    assert any(r.get('validation_phrasing', {}).get('attack') and r.get('validation_reprise_count')
+               for r in run.progress)
+    assert not inspected['generation_capabilities']['levare_reprise']
+    bad_weights = dict(migrated['model_state_dict'])
+    del bad_weights['levare_group.reprise.slopes']
+    assert not inspect_payload(dict(migrated, model_state_dict=bad_weights))['valid']
+    bad_contract = dict(migrated['training_contract'])
+    bad_contract['levare'] = dict(bad_contract['levare'], reprise='future_version')
+    assert not inspect_payload(dict(migrated, training_contract=bad_contract))['valid']
+    run(v2, root/'continued_reprise', '--resume', str(echo / last.name), '--validation-max-batches', '1',
+        '--validation-manifest', str(root / 'holdout.json'), '--lr', '0.00001', '--max-steps', '2')
+    restored = read(root/'continued_reprise'/last.name)
+    assert restored['config']['levare_reprise']
+    assert restored['training_contract']['levare'] == migrated['training_contract']['levare']
+    # Upgrade only the relative motion from the earlier role-only branch.
+    motion = root / 'add_motion'
+    run(v2, motion, '--init-checkpoint', str(echo / inference.name), '--levare-reprise', 'motion',
+        '--lr', '0.00001', '--max-steps', '1',
+        '--validation-manifest', str(root / 'holdout.json'), '--validation-max-batches', '1')
+    linked = read(motion / last.name)
+    assert linked['config']['levare_motion_reprise']
+    assert linked['training_contract']['levare']['motion_reprise_base_lr'] == .0002
+    assert 'reprise_base_lr' not in linked['training_contract']['levare']
+    assert inspect_payload(linked)['can_resume']
+    assert not inspect_payload(linked)['generation_capabilities']['levare_motion_reprise']
+    assert any(r.get('validation_motion_reprise_count', 0) > 0 for r in run.progress)
+    run(v2, root/'restore_motion', '--resume', str(motion / last.name), '--validation-max-batches', '1',
+        '--validation-manifest', str(root / 'holdout.json'), '--lr', '0.00001', '--max-steps', '2')
+    assert read(root/'restore_motion'/last.name)['training_contract']['levare'] == linked['training_contract']['levare']
+    # Lightweight reader can be learned without the dense acoustic networks.
+    lite = root / 'add_rhythm'
+    run(v2, lite, '--init-checkpoint', str(fresh / inference.name), '--levare-reprise', 'rhythm',
+        '--lr', '0.00001', '--max-steps', '1')
+    light = read(lite/last.name)
+    assert light['config']['levare_response'] and not light['config'].get('levare_interval')
+    assert not light['config'].get('levare_phrasing')
+    assert light['training_contract']['levare']['response_base_lr'] == .0002
+    assert inspect_payload(light)['training_capabilities']['levare_time_reprise']
+    assert not inspect_payload(light)['generation_capabilities']['levare_time_reprise']
+    bad = dict(light['model_state_dict'])
+    del bad['levare_group.response.gain']
+    assert not inspect_payload(dict(light, model_state_dict=bad))['valid']
+    run(v2, root/'restore_rhythm', '--resume', str(lite/last.name), '--lr', '0.00001', '--max-steps', '2')
+    assert read(root/'restore_rhythm'/last.name)['training_contract']['levare'] == light['training_contract']['levare']
+    run(v2, root/'more_rhythm', '--init-checkpoint', str(lite/inference.name), '--levare-reprise', 'full',
+        '--levare-phrasing', 'interval', '--lr', '0.00001', '--max-steps', '1')
+    enhanced = read(root/'more_rhythm'/last.name)
+    assert enhanced['training_contract']['levare']['motion_reprise_base_lr'] == .0002
+    assert 'response_base_lr' not in enhanced['training_contract']['levare']
+    assert inspect_payload(enhanced)['can_resume']
+    pairs = root/'with_partners'
+    run(v2, pairs, '--init-checkpoint', str(root/'more_rhythm'/inference.name), '--levare-reprise', 'paired',
+        '--lr', '0.00001', '--max-steps', '1')
+    added = read(pairs/last.name)
+    assert added['config']['levare_partner'] and inspect_payload(added)['can_resume']
+    assert added['training_contract']['levare']['partner_base_lr'] == .0002
+    assert added['training_contract']['levare']['alignment_base_lr'] == .0002
+    assert added['config']['levare_alignment']
+    assert 'response_base_lr' not in added['training_contract']['levare']
+    assert not inspect_payload(added)['generation_capabilities']['levare_partner']
+    bad = dict(added['model_state_dict'])
+    bad['levare_group.partner.gain'] = torch.tensor(float('nan'))
+    assert not inspect_payload(dict(added, model_state_dict=bad))['valid']
+    run(v2, root/'restore_pairs', '--resume', str(pairs/last.name), '--lr', '0.00001', '--max-steps', '2')
+    reloaded = read(root/'restore_pairs'/last.name)
+    assert reloaded['training_contract']['levare'] == added['training_contract']['levare']
+    # Upgrade exactly one component, leaving older music modules and the
+    # external event vocabulary intact. Resume reuses that same LR split.
+    interval = root/'add_interval'
+    run(v2, interval, '--init-checkpoint', str(motion / inference.name), '--levare-phrasing', 'interval',
+        '--lr', '0.00001', '--max-steps', '1',
+        '--validation-manifest', str(root / 'holdout.json'), '--validation-max-batches', '1')
+    timed = read(interval/last.name)
+    assert timed['config']['levare_interval'] and timed['config']['levare_motion_reprise']
+    assert timed['training_contract']['levare']['interval_base_lr'] == .0002
+    assert timed['config']['levare_response']
+    # A joint checkpoint without an explicit response switch has the same
+    # gain and optimizer layout. Check that more than one resume works.
+    from copy import deepcopy
+    previous = deepcopy(timed)
+    for key in ('model_config', 'config'):
+        previous[key].pop('levare_response', None)
+    del previous['training_contract']['levare']['response_base_lr']
+    assert inspect_payload(previous)['can_resume']
+    legacy = root/'prior_interval'
+    legacy.mkdir()
+    torch.save(previous, legacy/last.name)
+    run(v2, root/'upgrade_prior', '--resume', str(legacy/last.name), '--validation-max-batches', '1',
+        '--validation-manifest', str(root/'holdout.json'), '--lr', '0.00001', '--max-steps', '2')
+    run(v2, root/'resume_prior', '--resume', str(root/'upgrade_prior'/last.name), '--validation-max-batches', '1',
+        '--validation-manifest', str(root/'holdout.json'), '--lr', '0.00001', '--max-steps', '3')
+    assert read(root/'resume_prior'/last.name)['training_contract']['levare'] == timed['training_contract']['levare']
+    assert 'phrasing_base_lr' not in timed['training_contract']['levare']
+    assert inspect_payload(timed)['can_resume']
+    assert any(r.get('validation_interval', {}).get('weight', 0) > 0 for r in run.progress)
+    assert any(r.get('validation_time_reprise', {}).get('phases', 0) > 0 for r in run.progress)
+    assert all(not r.get('validation_time_reprise', {}).get('phase_support', 0) for r in run.progress)
+    bad_weights = dict(timed['model_state_dict'])
+    del bad_weights['levare_group.interval.query.0.weight']
+    assert not inspect_payload(dict(timed, model_state_dict=bad_weights))['valid']
+    bad_contract = dict(timed['training_contract'])
+    bad_contract['levare'] = dict(bad_contract['levare'], interval='unknown')
+    assert not inspect_payload(dict(timed, training_contract=bad_contract))['valid']
+    run(v2, root/'restore_interval', '--resume', str(interval/last.name), '--validation-max-batches', '1',
+        '--validation-manifest', str(root/'holdout.json'), '--lr', '0.00001', '--max-steps', '2')
+    assert read(root/'restore_interval'/last.name)['training_contract']['levare'] == timed['training_contract']['levare']
     assert fresh_export['training_contract']['levare']['local_audio_normalization'] == 'layer_norm_v1'
     mismatched = dict(fresh_export['config'], levare_local_norm=False)
     assert not inspect_payload(dict(fresh_export, config=mismatched, model_config=mismatched))['valid']

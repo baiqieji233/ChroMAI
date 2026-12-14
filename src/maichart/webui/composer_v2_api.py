@@ -26,7 +26,7 @@ from maichart.composer_v2.defaults import (
     FUTURE_CONFIGURATION_WEIGHT, GENERATION_DEFAULTS, MAX_BATCH_COUNT,
     MUSICAL_CONTEXT_CHOICES, MUSICAL_CONTEXT_PROBABILITY, MUSICAL_RELATION_CHOICES,
     MUSICAL_RELATION_FRACTION, TRAIN_DEFAULTS, resolve_auxiliary_policy,
-    resolve_finetune_scope, resolve_musical_context, resolve_levare_options, resolve_preparation,
+    resolve_finetune_scope, resolve_musical_context, resolve_levare_options, resolve_preparation, music_learning_options,
 )
 
 def inspection(path):
@@ -273,6 +273,7 @@ def _estimate_model(payload, mode):
                              levare_local_norm=mode == 'fresh' or config.levare_local_norm)
         config = replace(config, levare_preparation=resolve_preparation(
             payload.get('levare_preparation', 'auto'), family, mode, saved, scope))
+        config = replace(config, **music_learning_options(payload, family, mode, saved, scope))
         if scope in PHRASE_SCOPES and saved is not None:
             config = replace(ComposerV2Config.from_dict(saved), levare_phrase_codes=True)
         backbone = intent_policy.fixed_backbone_options(payload, saved=saved, scope=scope, resume=mode == 'resume')
@@ -661,6 +662,21 @@ def start_train(handler,payload,*,runtime):
         _arg(args, '--slide-route-learning', route_requested)
     prep_requested = payload.get('levare_preparation', 'auto')
     prep = resolve_preparation(prep_requested, family, mode, fixed if parent else None, scope)
+    music = music_learning_options(payload, family, mode, fixed if parent else None, scope)
+    for key in ('levare_reprise', 'levare_phrasing'):
+        requested = payload.get(key, 'auto')
+        if family == LEVARE_V2_FAMILY:
+            settings[key] = 'on' if music[key] else 'off'
+            if key == 'levare_reprise' and music['levare_motion_reprise']:
+                settings[key] = 'motion'
+            if key == 'levare_reprise' and music['levare_response'] and not music['levare_interval']:
+                settings[key] = 'full' if music['levare_motion_reprise'] else 'rhythm'
+            if key == 'levare_reprise' and music['levare_partner']:
+                settings[key] = 'paired'
+            if key == 'levare_phrasing' and music['levare_interval']:
+                settings[key] = 'interval'
+            if requested != 'auto':
+                _arg(args, '--'+key.replace('_', '-'), requested)
     if family == LEVARE_V2_FAMILY:
         settings['levare_preparation'] = 'on' if prep else 'off'
         if prep_requested != 'auto':
@@ -916,6 +932,17 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
         raise ValueError('提前结束抑制仅适用于连续事件检查点')
     settings['eos_suppression']=eos_suppression
     if eos_suppression:args.append('--eos-suppression')
+    pace_review = payload.get('levare_pace_review', False)
+    if not isinstance(pace_review, bool):
+        raise ValueError('复核持续过密必须为开关值')
+    if pace_review:
+        if family != LEVARE_V2_FAMILY or not checked.get('generation_capabilities', {}).get('levare_pace_review'):
+            raise ValueError('复核持续过密需要已训练局部压力与强化曲线的 Levare v2 检查点')
+        if intent_mode == 'off' or not intent_strength:
+            raise ValueError('复核持续过密需要启用配置组构思')
+        args.append('--levare-pace-review')
+    if family == LEVARE_V2_FAMILY:
+        settings['levare_pace_review'] = pace_review
     recover_gaps = payload.get('recover_music_gaps', False)
     if not isinstance(recover_gaps, bool):
         raise ValueError('修复曲中长空白必须为开关值')

@@ -10,6 +10,7 @@ import time
 import torch
 from maichart.levare.family import (
     CONTINUOUS_FAMILIES, LEVARE_FAMILIES, LEVARE_SCHEMAS, LEVARE_V2_FAMILY, PHRASE_SCOPES,
+    MUSIC_MODULES, music_policies,
 )
 from .codec import ComponentCodec
 from . import hand_plan, intent_policy, spatial_policy
@@ -112,6 +113,34 @@ def _group_updates(family, model_fields, weights, errors):
     parallel = model_fields.get('levare_parallel_sweeps', False)
     author = model_fields.get('levare_author_context', False)
     preparation = model_fields.get('levare_preparation', False)
+    reprise = model_fields.get('levare_reprise', False)
+    phrasing = model_fields.get('levare_phrasing', False)
+    motion = model_fields.get('levare_motion_reprise', False)
+    interval = model_fields.get('levare_interval', False)
+    response = model_fields.get('levare_response', bool(interval and reprise))
+    if type(response) is not bool or response and not reprise or interval and reprise and not response:
+        errors.append('Levare v2 节奏与时长呼应配置无效')
+        return 0
+    partner = model_fields.get('levare_partner', False)
+    alignment = model_fields.get('levare_alignment', False)
+    if type(alignment) is not bool or alignment and not partner:
+        errors.append('Levare v2 整组走向配置无效')
+        return 0
+    if type(partner) is not bool or partner and not (motion and response):
+        errors.append('Levare v2 双押配对配置无效')
+        return 0
+    if type(interval) is not bool or interval and not phrasing:
+        errors.append('Levare v2 落音间隔预判配置无效')
+        return 0
+    if type(motion) is not bool or motion and not reprise:
+        errors.append('Levare v2 相对走向配置无效')
+        return 0
+    if type(phrasing) is not bool or phrasing and not author:
+        errors.append('Levare v2 采音与动作衔接配置无效')
+        return 0
+    if type(reprise) is not bool or reprise and not author:
+        errors.append('Levare v2 乐句呼应配置无效')
+        return 0
     if type(preparation) is not bool or preparation and not author:
         errors.append('Levare v2 局部压力与铺垫配置无效')
         return 0
@@ -123,7 +152,9 @@ def _group_updates(family, model_fields, weights, errors):
         return 0
     with torch.device('meta'):
         expected = ConfigurationGroups(width, parallel_sweeps=parallel, author_context=author,
-                                       preparation=preparation).state_dict()
+                                       preparation=preparation, reprise=reprise, phrasing=phrasing,
+                                       motion_reprise=motion, interval=interval, response=response,
+                                       partner=partner, alignment=alignment).state_dict()
     if supplied.keys() != expected.keys() or any(
         not isinstance(supplied[k], torch.Tensor) or supplied[k].shape != v.shape
         for k, v in expected.items()
@@ -139,6 +170,30 @@ def _group_updates(family, model_fields, weights, errors):
         if count.dtype != torch.long or count.device.type == 'meta' or int(count) < 0:
             errors.append('Levare v2 铺垫更新计数无效')
             return 0
+    if phrasing:
+        count = supplied['phrasing.updates']
+        if count.dtype != torch.long or count.device.type == 'meta' or int(count) < 0:
+            errors.append('Levare v2 采音与动作衔接更新计数无效')
+            return 0
+    if reprise:
+        slopes = supplied['reprise.slopes']
+        if (slopes.device.type == 'meta' or not slopes.is_floating_point()
+                or not torch.isfinite(slopes).all()):
+            errors.append('Levare v2 乐句呼应权重无效')
+            return 0
+    for active, module, label in ((motion, 'motion_reprise', '相对走向'), (interval, 'interval', '落音间隔预判'),
+                                  (partner, 'partner', '双押配对'), (alignment, 'alignment', '整组走向')):
+        if not active:
+            continue
+        gain = supplied[module + '.gain']
+        if gain.device.type == 'meta' or not gain.is_floating_point() or not torch.isfinite(gain).all():
+            errors.append(f'Levare v2 {label}权重无效')
+            return 0
+    if response:
+        gain = supplied['response.gain']
+        if gain.device.type == 'meta' or not gain.is_floating_point() or not torch.isfinite(gain).all():
+            errors.append('Levare v2 节奏与时长呼应权重无效')
+            return 0
     return int(counter)
 
 
@@ -151,7 +206,7 @@ def inspect_payload(payload):
     if not isinstance(config,dict): errors.append("缺少模型配置")
     training = payload.get('training_contract')
     saved_training = training if isinstance(training, dict) else {}
-    from .intensity import POLICIES as CURVE_POLICIES
+    from .intensity import POLICIES as CURVE_POLICIES, ENHANCED as ENHANCED_CURVE
     model_fields = config if isinstance(config, dict) else {}
     if model_fields.get('family', FAMILY) != family:
         errors.append('模型权重与配置的模型族不一致')
@@ -168,6 +223,24 @@ def inspect_payload(payload):
     local_norm = model_fields.get('levare_local_norm', False)
     levare_contract = saved_training.get('levare')
     preparation = model_fields.get('levare_preparation', False)
+    reprise = model_fields.get('levare_reprise', False)
+    motion_reprise = model_fields.get('levare_motion_reprise', False)
+    phrasing = model_fields.get('levare_phrasing', False)
+    interval = model_fields.get('levare_interval', False)
+    response = model_fields.get('levare_response', bool(interval and reprise))
+    partner = model_fields.get('levare_partner', False)
+    alignment = model_fields.get('levare_alignment', False)
+    # _group_updates checks dependencies and actual tensor shapes. Also
+    # reject a missing, stale or unclaimed version for any active reader.
+    saved_readers = levare_contract if isinstance(levare_contract, dict) else {}
+    active = dict(reprise=reprise, motion_reprise=motion_reprise, phrasing=phrasing,
+                  interval=interval, response=response, partner=partner, alignment=alignment)
+    if any(active.values()) or saved_readers.keys() & MUSIC_MODULES.keys():
+        for name, policy in music_policies().items():
+            if not active[name] and name not in saved_readers:
+                continue
+            if family != LEVARE_V2_FAMILY or active[name] is not True or saved_readers.get(name) != policy:
+                errors.append(MUSIC_MODULES[name] + '和检查点版本不匹配')
     if preparation or isinstance(levare_contract, dict) and 'preparation' in levare_contract:
         from maichart.levare.pressure import POLICY, VERSION
         from maichart.levare.landmarks import VERSION as MUSIC_VERSION
@@ -364,6 +437,13 @@ def inspect_payload(payload):
             levare_phrase_writer=phrase_writer and family != LEVARE_V2_FAMILY,
             configuration_groups=not errors and family == LEVARE_V2_FAMILY,
             levare_group_updates=group_updates,
+            levare_reprise=bool(not errors and reprise),
+            levare_motion_reprise=bool(not errors and motion_reprise),
+            levare_phrasing=bool(not errors and phrasing),
+            levare_interval=bool(not errors and interval),
+            levare_time_reprise=bool(not errors and response),
+            levare_partner=bool(not errors and partner),
+            levare_alignment=bool(not errors and alignment),
             levare_preparation=bool(not errors and preparation),
             spatial_policy=spatial,
             future_configuration_policy=future_policy, future_configuration_weight=future_weight,
@@ -379,8 +459,25 @@ def inspect_payload(payload):
         generation_capabilities=dict(component_sequence=True,fine_note_strength=False,local_onset_guidance=False,
             levare_review=family in LEVARE_FAMILIES, phrase_intent=family in LEVARE_FAMILIES or intent == intent_policy.POLICY,
             configuration_groups=not errors and group_updates > 0,
+            levare_reprise=bool(not errors and reprise and group_updates > 0
+                                and torch.count_nonzero(weights['levare_group.reprise.slopes']).item()),
+            levare_motion_reprise=bool(not errors and motion_reprise and group_updates > 0
+                                       and torch.count_nonzero(weights['levare_group.motion_reprise.gain']).item()),
+            levare_phrasing=bool(not errors and phrasing and group_updates > 0
+                                 and int(weights['levare_group.phrasing.updates']) > 0),
+            levare_interval=bool(not errors and interval and group_updates > 0
+                                 and torch.count_nonzero(weights['levare_group.interval.gain']).item()),
+            levare_alignment=bool(not errors and alignment and group_updates > 0
+                                  and torch.count_nonzero(weights['levare_group.alignment.gain']).item()),
+            levare_partner=bool(not errors and partner and group_updates > 0
+                                and torch.count_nonzero(weights['levare_group.partner.gain']).item()),
+            levare_time_reprise=bool(not errors and response and group_updates > 0
+                                     and torch.count_nonzero(weights['levare_group.response.gain']).item()),
             levare_preparation=bool(not errors and preparation and group_updates > 0
                                     and int(weights['levare_group.preparation.updates']) > 0),
+            levare_pace_review=bool(not errors and family == LEVARE_V2_FAMILY and preparation
+                                    and group_updates > 0 and int(weights['levare_group.preparation.updates']) > 0
+                                    and model_fields.get('intensity_policy') == ENHANCED_CURVE),
             levare_phrase_codes=phrase_selector and family != LEVARE_V2_FAMILY,
             local_writing_condition=future_policy in AUDIO_WRITING_POLICIES,
             motion_and_entry_condition=future_policy in MOTION_WRITING_POLICIES,

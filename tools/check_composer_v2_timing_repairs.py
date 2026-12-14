@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from maichart.composer_v2.gap_recovery import MusicGapRecovery
+from maichart.composer_v2.generate import _sample
 from maichart.composer_v2.leading_silence import first_event_after, opening_grid_adjustment
 from maichart.composer_v2.probability_audit import EventProbability
 from maichart.composer_v2.retry_sampling import RejectedEventTree
@@ -111,6 +112,55 @@ def check_opening(temperature, *, pickup=False, short=False):
     assert sampler._probability.tokens == timing
 
 
+def check_integer_closure(after, end, planned, alternative, expected, temperature, *, opening=False,
+                          bounds=None, family='levare_v2', attempts=1):
+    """Exercise the real retry tree, including the greedy and probability-audit paths."""
+    sampler = EventSampler.__new__(EventSampler)
+    codec = sampler.codec = StreamCodec.fit(['1'])
+    sampler.model = SimpleNamespace(config=SimpleNamespace(family=family))
+    sampler.song = SimpleNamespace(first_event_after=F(after) if opening else -1)
+    sampler.temperature, sampler.top_p = temperature, .9
+    sampler.generator = torch.Generator().manual_seed(379219)
+    sampler.max_tokens = 100
+    sampler.retry_stats = {}
+    sampler._retry_tree = RejectedEventTree()
+    sampler._retry_base = [codec.event_end_id]
+    sampler._retry_condition = True
+    sampler._probability = EventProbability()
+    sampler._rewind = lambda target: None
+    sampler.proposal_scope = {'target_prefix_length': 1}
+    preferred, backup = codec._time(F(planned)), codec._time(F(alternative))
+
+    def logits(tokens):
+        prefix = tokens[1:]
+        row = torch.full((len(codec.tokens),), -48.)
+        row[codec._time(F(0))[-1] if prefix and prefix[-1] == codec.phase_id else codec.phase_id] = 0.
+        if backup[:len(prefix)] == prefix:
+            row[backup[len(prefix)]] = 7.
+        if preferred[:len(prefix)] == prefix:
+            row[preferred[len(prefix)]] = 15.
+        return row
+
+    sampler._logits = logits
+    timing = sampler._sample_time(sampler._retry_base, F(after), F(end), bounds, None)
+    assert sampler._time_beat(timing) == F(expected), [codec.tokens[t] for t in timing]
+    assert sampler.retry_stats.get('numeric_replans', 0) == attempts
+    assert sampler._probability.tokens == timing
+    assert all(torch.isfinite(row).all() for row in sampler._probability.rows)
+
+
+def check_pruned_closure(device):
+    for digits in (1, 2, 6, 10):
+        for seed in (1213, 7123):
+            logits = torch.arange(16, dtype=torch.float32, device=device) * .21
+            logits[11] = -60.
+            before = torch.Generator(device).manual_seed(seed)
+            after = torch.Generator(device).manual_seed(seed)
+            old = _sample(logits, range(digits), before, .87, .95)
+            new = _sample(logits, (*range(digits), 11), after, .87, .95, virtual_stop=11)
+            assert old == new and torch.equal(before.get_state(), after.get_state())
+
+
 def check_detected_opening_clock(directory):
     times = np.arange(1500) / 100
     flux = np.zeros_like(times)
@@ -190,5 +240,15 @@ if __name__ == '__main__':
         check_opening(temperature)
         check_opening(temperature, pickup=True)
         check_opening(temperature, short=True)
+        check_integer_closure(6, 60, 4, 8, 8, temperature, opening=True)
+        check_integer_closure(40, 201, 18, 41, 41, temperature)
+        check_integer_closure(40, 201, 18, 41, 41, temperature, bounds=(F(40), F(194)))
+        check_integer_closure(6, 60, 40, 8, 40, temperature, opening=True, attempts=0)
+        check_integer_closure(39, 41, 4, F(161, 4), F(161, 4), temperature,
+                              bounds=(F(40), F(41)), attempts=0)
+        check_integer_closure(6, 60, 40, 8, 40, temperature, family='levare_v1', attempts=0)
+    check_pruned_closure('cpu')
+    if torch.cuda.is_available():
+        check_pruned_closure('cuda')
     check_active_opening_gap()
     print('PASS: exact playback export, verified opening clock, and gap recovery.')

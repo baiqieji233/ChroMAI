@@ -216,20 +216,31 @@ def check_tail_repair():
     assert accepted == ['4>1[4:1]'], accepted
 
 
-def check_model(root, preparation=False):
+def check_model(root, preparation=False, reprise=False, phrasing=False, motion=False, interval=False, response=False, partner=False, alignment=False):
     manifest = fixture(root)
+    if reprise:
+        import wave
+        # Varying timbre makes the post-timing read observable.
+        t = np.arange(12*24000) / 24000.
+        x = np.sin(2*np.pi*(180*t + 84*t*t)) * np.sin(5*t)
+        with wave.open(str(root/'train.wav'), 'wb') as audio:
+            audio.setparams((1, 2, 24000, 0, 'NONE', 'PCM'))
+            audio.writeframes((x*16000).astype('<i2').tobytes())
     (root/'train.txt').write_text('&first=0\n&lv_5=12\n&inote_5=(120){16}'
         '1h[4:1],2,3,4,2/4,3/5,4/6,3/5,2/4,3-7[8:1],8,5,6,7,8,1,'
         '2,3,4,5,6,7,8,1,E\n', encoding='utf-8')
     with contextlib.redirect_stdout(io.StringIO()):
         data = LevareV2Dataset(manifest, cache_dir=root/'cache', audio_backend='native',
             max_tokens=512, landmark_actions=True, training_window_events=8,
-            parallel_sweeps=True, author_context=True, preparation=preparation)
+            parallel_sweeps=True, author_context=True, preparation=preparation, reprise=reprise, phrasing=phrasing,
+            motion_reprise=motion, interval=interval, response=response, partner=partner, alignment=alignment)
     config = ComposerV2Config(d_model=32, nhead=4, layers=2, dim_feedforward=64, audio_layers=1,
         song_layers=1, dropout=0., audio_backend='native', sequence_policy='continuous_events_v1',
         family='levare_v2', levare_action_grounding=True, levare_action_selection=True,
         max_tokens=512, levare_parallel_sweeps=True, levare_author_context=True, levare_local_norm=True,
-        levare_preparation=preparation)
+        levare_preparation=preparation, levare_reprise=reprise, levare_phrasing=phrasing,
+        levare_motion_reprise=motion, levare_interval=interval, levare_response=response, levare_partner=partner,
+        levare_alignment=alignment)
     codec, song = data.codec, data.songs[0]
     target = chart('1h[2:1]/3 3/1h[4:2] 1h[4:1]/3')
     material = data.build_stream(song, [], Fraction(0), training=True, target=target)
@@ -250,6 +261,48 @@ def check_model(root, preparation=False):
     model.train()
     outputs = model(batch)
     model.loss(outputs, batch)[0].backward()
+    if interval:
+        assert outputs['levare_interval_loss'] > 0
+        for name in ('gain', 'context.weight', 'hear.0.weight', 'query.0.weight', 'compare.2.weight'):
+            value = group.interval.get_parameter(name).grad
+            assert value is not None and torch.isfinite(value).all() and value.abs().sum() > 0, name
+        with torch.no_grad():
+            group.interval.gain.fill_(.04)
+    if response or interval and reprise:
+        # Compare live and teacher-forced replay with signed timing votes
+        # active, including a fresh history at a nonzero cursor.
+        assert group.response.gain.grad is not None
+        assert torch.isfinite(group.response.gain.grad).all()
+        with torch.no_grad():
+            group.response.gain.fill_(.025)
+    if partner:
+        assert group.partner.gain.grad is not None
+        with torch.no_grad():
+            group.partner.gain.fill_(.05)
+            if alignment:
+                assert group.alignment.gain.grad is not None
+                group.alignment.gain.fill_(.05)
+    if reprise:
+        grad = group.reprise.slopes.grad
+        assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0
+        with torch.no_grad():
+            group.reprise.slopes.fill_(.025)
+    if motion:
+        grad = group.motion_reprise.gain.grad
+        assert grad is not None and torch.isfinite(grad) and grad.abs() > 0
+        with torch.no_grad():
+            group.motion_reprise.gain.fill_(.03)
+    if phrasing:
+        for name in ('perform.clock.0.weight', 'perform.sound.weight', 'perform.context.weight',
+                     'perform.output.weight', 'time.weight', 'prepare.weight', 'arrival.weight', 'action.weight',
+                     'articulate.weight'):
+            grad = group.phrasing.get_parameter(name).grad
+            assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0, name
+        with torch.no_grad():
+            group.phrasing.updates.fill_(2)
+            for layer in (group.phrasing.time, group.phrasing.prepare, group.phrasing.arrival,
+                          group.phrasing.action, group.phrasing.articulate):
+                layer.weight.normal_(0., .1)
     if preparation:
         assert outputs['levare_pressure_mass'] > 0
         for name in ('predict.0.weight', 'translate.weight', 'reply.weight', 'write.weight'):
@@ -294,6 +347,10 @@ def check_model(root, preparation=False):
         torch.testing.assert_close(read('1-5[8:1]/2-6[8:1]'), read('2-6[8:1]/1-5[8:1]'))
         torch.testing.assert_close(read('1-5[8:1]'), read('1-5[8:1]', 7))
         normal = model(batch)
+        if phrasing:
+            poisoned = model(dict(batch, levare_pulse_target=torch.zeros_like(batch['levare_pulse_target'])))
+            torch.testing.assert_close(normal['logits'], poisoned['logits'], rtol=0, atol=0)
+            torch.testing.assert_close(normal['levare_group_choices'], poisoned['levare_group_choices'])
         if preparation:
             altered = model(dict(batch, levare_prep_target=torch.zeros_like(batch['levare_prep_target']),
                                    levare_prep_response=torch.zeros_like(batch['levare_prep_response'])))
@@ -343,7 +400,8 @@ def check_model(root, preparation=False):
         full = model.group_signal(check, {'levare_plan': plan}, 0, check['input_ids'].size(1))
         size = len(stream['input_ids'])
         def make():
-            return StreamingGroups(stream['_group_snapshot'], codec, song.clock, group, inputs, plan)
+            return StreamingGroups(stream['_group_snapshot'], codec, song.clock, group, inputs, plan,
+                                   reprise_prefix=stream.get('_reprise_prefix'))
         steps = make()
         tokens = codec.encode_points(target)
         # Compare every token, including the time between [AT] and F:.
@@ -369,6 +427,29 @@ def check_model(root, preparation=False):
                                intent_options=dict(intent_seed=357))
         assert sampler.prefix == check['input_ids'][0, :size].tolist()
         logits = model.decode(check, model.encode_audio(check), incremental=False)
+        if response or interval and reprise:
+            # A movement advice change only needs a readout. A change to
+            # the actual transformer input must still pay for a full decode.
+            from unittest.mock import patch
+            from maichart.composer_v2.writing_probe import compare_reader
+            cache = model.encode_audio(check)
+            current = group(check, cache['levare_plan'])
+            cache['configuration_groups'] = current
+            normal, score = compare_reader(model, check, cache)
+            torch.testing.assert_close(normal, logits, rtol=0, atol=0)
+            edited = current['delta'].clone()
+            edited[..., model.config.d_model:] += .25
+            for change, passes in ((dict(mute_time_reprise=True), 0),
+                    (dict(mute_partner=True), 0),
+                    (dict(mute_alignment=True), 0),
+                    (dict(configuration_groups=dict(current, delta=edited)), 0),
+                    (dict(configuration_groups=dict(current, delta=edited + .05)), 1)):
+                expected = model.decode(check, {**cache, **change}, incremental=False)
+                with patch.object(model, 'decode', wraps=model.decode) as calls:
+                    result = score(change)
+                    assert calls.call_count == passes
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+            assert not torch.equal(normal, expected)
         for n in range(len(tokens)):
             streamed = sampler._logits(tokens[:n])
             torch.testing.assert_close(streamed, logits[0, size+n-1], rtol=1.e-4, atol=3.e-5)
@@ -421,11 +502,33 @@ def check_ending():
     begin, stop = test.window(after, None, end, 0.)
     assert 31.99 < CLOCK.at(begin) <= 32. < CLOCK.at(stop) <= 36.
     assert test.window(after, test._beat(68.), end, 0.) is None  # intentional gap
+    assert test.window(after, test._beat(68.), end, 0., numeric_retry=True) is not None
+    assert test.window(after, test._beat(33.), end, 0., numeric_retry=True) is None
+    assert test.window(after, test._beat(68.), end, 67., numeric_retry=True) is None
     assert test.window(after, None, test._beat(55.), 0.) is None  # local edit
     assert test.window(after, None, end, 79.) is None  # sustained action
     assert test.window(test._beat(77.), None, end, 0.) is None  # fading out
     test.runs, test.ends = [(32., 35.)], [35.]
     assert test.window(after, None, end, 0.) is None  # isolated accent
+
+    # Loud music much later confirms that EOS was premature. It must not
+    # force the decoder to skip a much quieter but active introduction.
+    loud = (stamps >= 51.) & (stamps < 85.)
+    quiet = (stamps >= 28.) & (stamps < 46.)
+    audio.mel = np.column_stack((loud + quiet * .06, loud * 4. + quiet * .8)).astype(np.float32)
+    test = MusicGapRecovery(song, end_only=True)
+    curve(3.)
+    lower, upper = test.window(after, None, end, 0.)
+    assert 27.99 < CLOCK.at(lower) <= 28. < 51. < CLOCK.at(upper)
+    assert test.window(after, test._beat(72.), end, 0.) is None
+    constrained, _ = test.window(after, None, end, 48.)
+    assert 50.99 < CLOCK.at(constrained) <= 51.
+    test.set_curve(dict(points=[dict(time_sec=t, event_rate=r) for t, r in
+                                ((0., 0.), (50., 0.), (51., 4.), (90., 4.))]))
+    constrained, _ = test.window(after, None, end, 0.)
+    assert 50.99 < CLOCK.at(constrained) <= 51.
+    test.runs = test.ends = []
+    assert test.window(after, None, end, 0.) is None
 
 
 if __name__ == '__main__' and len(sys.argv) == 2:
@@ -442,6 +545,14 @@ if __name__ == '__main__' and len(sys.argv) == 2:
     check_ending()
     check_model(Path(sys.argv[1]))
     check_model(Path(sys.argv[1]), True)
+    check_model(Path(sys.argv[1]), True, True)
+    check_model(Path(sys.argv[1]), True, True, True)
+    check_model(Path(sys.argv[1]), True, True, True, True)
+    check_model(Path(sys.argv[1]), True, True, True, True, True)
+    check_model(Path(sys.argv[1]), True, True, response=True)
+    check_model(Path(sys.argv[1]), True, True, motion=True, response=True)
+    check_model(Path(sys.argv[1]), True, True, motion=True, response=True, partner=True)
+    check_model(Path(sys.argv[1]), True, True, True, True, True, partner=True, alignment=True)
     print('PASS: author history, pre/post-time causality, replay, scoring and draft clocks')
 elif __name__ == '__main__':
     # Release any memory-mapped audio handles before Windows removes the cache.

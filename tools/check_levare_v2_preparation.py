@@ -157,9 +157,17 @@ def check_choices():
 
 
 @torch.inference_mode()
-def check_replay():
+def check_replay(reprise=False, motion=False, interval=False):
     from maichart.composer_v2.cuda_decoder import CudaDecoderRuntime
-    model = ConfigurationGroups(32, parallel_sweeps=True, author_context=True, preparation=True).cuda().eval()
+    from maichart.levare.reprise import WIDTH as REPRISE_WIDTH
+    model = ConfigurationGroups(32, parallel_sweeps=True, author_context=True, preparation=True,
+                                reprise=reprise, phrasing=reprise, motion_reprise=motion, interval=interval).cuda().eval()
+    if motion:
+        model.motion_reprise.gain.fill_(.03)
+    if reprise:
+        model.reprise.slopes.normal_(0., .02)
+        for layer in (model.phrasing.prepare, model.phrasing.arrival, model.phrasing.action, model.phrasing.time):
+            layer.weight.normal_(0., .02)
     model.write.weight.normal_(0., .05)
     model.arrival.weight.normal_(0., .1)
     model.preparation.write.weight.normal_(0., .05)
@@ -174,7 +182,16 @@ def check_replay():
                 prep_grid=torch.arange(32, device='cuda')[None]/2.,
                 prep_signal=random(1, 32, model.preparation.translate.out_features + len(FIELDS)+1))
     options = dict(intent_seed=501, intent_top_p=.92, intent_temperature=.8)
+    if reprise:
+        from maichart.levare.phrasing import CUES
+        plan.update(pulse_grid=torch.arange(500, device='cuda')[None].float()/25,
+                    pulse_cues=random(1, 500, CUES).tanh())
     facts = torch.zeros(1, HISTORY, PARALLEL_WIDTH, device='cuda')
+    if interval:
+        from maichart.levare.group_data import PARALLEL_INDEX
+        model.interval.gain.fill_(.03)
+        facts[..., PARALLEL_INDEX['valid']] = 1.
+        plan.update(interval_wave=random(1, 500, 20), interval_level=random(1, 1))
     retained = []
     for i in (0, 2, 9, 12, 2):
         values = (facts, torch.tensor([[[i, 1.]]], device='cuda'), random(1, 1, AUTHOR_WIDTH))
@@ -187,7 +204,7 @@ def check_replay():
     for fast, slow in reversed(retained):
         for a, b in zip(fast, slow, strict=True):
             torch.testing.assert_close(a, b, rtol=0, atol=0)
-        t = random(1, 1, 6)
+        t = random(1, 1, 6 + (REPRISE_WIDTH if reprise else 0) + (8 if motion else 0))
         reference = model.arrive_stream(slow[1:], t, plan, options, facts)
         actual, = runtime.group_step(model, plan, options, (facts, t, *fast[1:]), arriving=True)
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
@@ -203,5 +220,8 @@ if __name__ == '__main__':
     check_choices()
     if torch.cuda.is_available() and torch.version.cuda:
         check_replay()
+        check_replay(reprise=True)
+        check_replay(reprise=True, motion=True)
+        check_replay(reprise=True, motion=True, interval=True)
         print('CUDA candidate replay and rollback matched exactly.')
     print('PASS: Chart;Gate pressure, preparation and unchanged movement.')

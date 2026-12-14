@@ -3,7 +3,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .group_data import (WIDTH, HISTORY, INDEX, SHAPE, DYNAMICS, RELATIONS, INTERACTIONS,
+from .group_data import (WIDTH, HISTORY, LANDING_WIDTH, INDEX, SHAPE, DYNAMICS, RELATIONS, INTERACTIONS,
                          PARALLEL_INDEX, PARALLEL_WIDTH, PARALLEL_RELATIONS, PARALLEL_MOTION, STARTS)
 from .phrase_codes import nucleus
 from .author_context import WIDTH as AUTHOR_WIDTH, PATTERNS, STROKES, LIVE, COUNTS
@@ -139,12 +139,47 @@ class ConfigurationGroups(nn.Module):
     future groups but its codes are used only in explicitly scheduled exercises.
     """
 
-    def __init__(self, width, *, parallel_sweeps=False, author_context=False, preparation=False):
+    def __init__(self, width, *, parallel_sweeps=False, author_context=False, preparation=False,
+                 reprise=False, phrasing=False, motion_reprise=False, interval=False, response=False, partner=False,
+                 alignment=False):
         super().__init__()
         self.register_buffer('updates', torch.zeros((), dtype=torch.long))
         self.progress = 0.
         self.parallel_sweeps = parallel_sweeps
         self.author_context = author_context
+        if reprise:
+            from .reprise import Reprise
+            self.reprise = Reprise()
+        if motion_reprise:
+            if not reprise:
+                raise ValueError('相对走向需要先启用乐句呼应')
+            from .relative_motion import MotionReprise
+            self.motion_reprise = MotionReprise()
+        if phrasing:
+            from .phrasing import Phrasing
+            with torch.random.fork_rng(devices=[]):
+                self.phrasing = Phrasing(width, 96, LATENT)
+        if interval:
+            if not phrasing:
+                raise ValueError('落音间隔预判需要采音与动作衔接')
+            from .intervals import IntervalForecast
+            with torch.random.fork_rng(devices=[]):
+                self.interval = IntervalForecast()
+        if response or interval and reprise:
+            if not reprise:
+                raise ValueError('节奏与时长呼应需要先启用乐句呼应')
+            from .responses import TemporalResponse
+            self.response = TemporalResponse()
+        if partner:
+            if not motion_reprise or not hasattr(self, 'response'):
+                raise ValueError('双押配对需要相对走向和节奏呼应')
+            from .partners import PairReprise
+            self.partner = PairReprise()
+        if alignment:
+            if not partner:
+                raise ValueError('整组走向需要启用双押配对')
+            from .relative_motion import SequenceReprise
+            self.alignment = SequenceReprise()
         if preparation:
             from .preparation import Preparation
             with torch.random.fork_rng(devices=[]):
@@ -586,7 +621,7 @@ class ConfigurationGroups(nn.Module):
         selected = (choices[:, :-1, None] == slots) & valid[..., None] & truth[..., -1:].bool()
         return torch.cat((counts, selected.sum((0, 1))))
 
-    def propose_groups(self, facts, clocks, plan, authored=None):
+    def propose_groups(self, facts, clocks, plan, authored=None, musical_guide=None):
         # clocks[i] is the time of the last closed event, not the target.
         grid = plan['music_beats'].masked_fill(~plan['mask'], float('inf')).contiguous()
         offset = torch.searchsorted(grid, clocks[..., 0].contiguous(), right=True)
@@ -618,6 +653,8 @@ class ConfigurationGroups(nn.Module):
         if hasattr(self, 'preparation'):
             guide, preference, direct = self.preparation.read(plan, clocks[..., 0])
             hidden = hidden + .35 * guide
+        if musical_guide is not None:
+            hidden = hidden + musical_guide.to(hidden.dtype)
         proposals = self.propose(hidden).float().reshape(*hidden.shape[:2], CHOICES, LATENT).tanh()
         scores = self.rank(hidden).float()
         return hidden, proposals, scores, encoded, active, close, left, opening, preference, direct
@@ -898,7 +935,7 @@ class ConfigurationGroups(nn.Module):
         timing = self._start_timing(landing[..., :1].remainder(1.), landing[..., 1:])
         return self.start_clock(timing).float()
 
-    def _arrive(self, prepared, landing, plan, adjustment=None):
+    def _arrive(self, prepared, landing, plan, adjustment=None, response=None):
         # Re-rank the SAME possible continuations exactly once, when the
         # writer finishes the fractional beat. No selected ID or sampled
         # confidence is fed back. Reuse the counter draw to isolate new facts.
@@ -913,27 +950,60 @@ class ConfigurationGroups(nn.Module):
         if hasattr(self, 'preparation'):
             _, preference, direct = self.preparation.read(plan, landing[..., 0])
             scores = scores + self.preparation.bonus(proposals, preference)
-        return scores + self.arrival(cue).float(), direct
+        articulation = None
+        if hasattr(self, 'phrasing'):
+            choice, change, articulation = self.phrasing.after(plan, landing, proposals)
+            scores = scores + choice
+            change = F.pad(change, (8, WRITER_WIDTH - 8 - 2*len(KINDS) + 1))
+            response = change if response is None else response + change
+        return scores + self.arrival(cue).float(), direct, response, articulation
 
-    def _project(self, hidden, code, facts, direct=None):
+    def reprise_bias(self, evidence):
+        if not hasattr(self, 'motion_reprise'):
+            return self.reprise(evidence)
+        from .reprise import WIDTH as ROLE_WIDTH
+        roles = self.reprise(evidence[..., :ROLE_WIDTH])
+        pads = self.motion_reprise(evidence[..., ROLE_WIDTH:])
+        return torch.cat((pads, roles[..., 8:]), -1)
+
+    def _post_time(self, landing):
+        if not hasattr(self, 'reprise'):
+            return landing, None
+        # No route to the time prediction or the planner. The read is made
+        # once and shared by guided and unguided writing at the same beat.
+        return landing[..., :LANDING_WIDTH], self.reprise_bias(landing[..., LANDING_WIDTH:])
+
+    def _project(self, hidden, code, facts, direct=None, response=None, timing=None):
         delta = self.write(torch.cat((hidden, code), -1)).tanh() * .35
         if direct is not None:
             density = facts[:, HISTORY-1:, INDEX['density']:INDEX['density']+1]
             delta = delta + self.preparation.writer(direct, density)
+        if timing is not None:
+            delta = delta + timing.to(delta.dtype)
         actions = self._action_delta(code, facts)
+        if response is not None:
+            actions = actions + response
         return torch.cat((delta, actions.to(delta.dtype)), -1)
 
     def arrive_stream(self, prepared, landing, plan, batch, facts):
         hidden, proposals, _, anchor = prepared
-        scores, direct = self._arrive(prepared, landing, plan)
+        landing, response = self._post_time(landing)
+        scores, direct, response, articulation = self._arrive(prepared, landing, plan, response=response)
         code, _ = self._select(scores, proposals, batch, anchor)
         if 'levare_group_override' in batch:
             code = batch['levare_group_override'].expand_as(code)
-        return self._project(hidden, code, facts, direct)
+        delta = self._project(hidden, code, facts, direct, response, articulation)
+        if hasattr(self, 'interval'):
+            from .intervals import COUNT
+            delta = F.pad(delta, (0, COUNT))
+        return delta
 
     def forward(self, batch, plan, *, learn=False):
+        guide = timing = None
+        if hasattr(self, 'phrasing'):
+            guide, timing = self.phrasing.before(plan, batch['levare_group_clock'][..., 0])
         outputs = self.propose_groups(batch['levare_group_facts'], batch['levare_group_clock'], plan,
-                                      batch.get('levare_author'))
+                                      batch.get('levare_author'), guide)
         hidden, proposals, scores, _, active, close, anchor, _, preference, direct = outputs
         # Re-evaluate the same candidates at the chosen beat. Do not add
         # the pre-timing vote a second time or store it in the next event.
@@ -944,10 +1014,12 @@ class ConfigurationGroups(nn.Module):
         chosen, indices = self._select(scores, proposals, batch, anchor)
         initial, early = indices, chosen
         early_cue = direct
-        arrived = adjustment = None
+        arrived = adjustment = response = echo = None
+        articulation = timing
         if self.author_context and 'levare_landing' in batch:
-            adjustment = self._start_adjustment(batch['levare_landing'])
-            arrived, direct = self._arrive(prepared, batch['levare_landing'], plan, adjustment)
+            landing, echo = self._post_time(batch['levare_landing'])
+            adjustment = self._start_adjustment(landing)
+            arrived, direct, response, articulation = self._arrive(prepared, landing, plan, adjustment, echo)
             chosen, indices = self._select(arrived, proposals, batch, anchor)
         metrics = {}
         causal = chosen
@@ -967,19 +1039,37 @@ class ConfigurationGroups(nn.Module):
             # A demonstration summarizes a whole future movement. Teach its
             # output mapping at this decision only, never store the answer in
             # a decoder state that subsequent time predictions can attend to.
-            auxiliary = self._project(hidden, causal, facts, direct)
-            delta = torch.cat((auxiliary[..., :self.write.out_features],
-                               self._action_delta(chosen, facts).to(auxiliary.dtype)), -1)
+            auxiliary = self._project(hidden, causal, facts, direct, response, articulation)
+            actions = self._action_delta(chosen, facts)
+            if response is not None:
+                actions = actions + response
+            delta = torch.cat((auxiliary[..., :self.write.out_features], actions.to(auxiliary.dtype)), -1)
         else:
-            delta = self._project(hidden, chosen, facts, direct)
-            auxiliary = delta if causal is chosen else self._project(hidden, causal, facts, direct)
+            delta = self._project(hidden, chosen, facts, direct, response, articulation)
+            auxiliary = delta if causal is chosen else self._project(hidden, causal, facts, direct, response, articulation)
         if arrived is not None:
             # Before F: only the initial score and completed prefix are
             # available. Even scheduled demonstrations are post-time only.
-            before = self._project(hidden, early, facts, early_cue)
+            before = self._project(hidden, early, facts, early_cue, timing=timing)
             delta = torch.stack((before, delta), 2).flatten(1, 2)
             auxiliary = delta if causal is chosen else torch.stack((before, auxiliary), 2).flatten(1, 2)
             scores = arrived
+        if hasattr(self, 'interval'):
+            votes, prior, heard = self.interval(plan, facts, batch['levare_group_clock'])
+            if plan.get('mute_interval', False):
+                votes = torch.zeros_like(votes)
+            if learn and votes.size(1) > 1:
+                metrics.update(self.interval.objective(prior, heard, batch))
+            if arrived is not None:
+                votes = torch.stack((votes, torch.zeros_like(votes)), 2).flatten(1, 2)
+            shared = auxiliary is delta
+            votes = votes.to(delta.dtype)
+            delta = torch.cat((delta, votes), -1)
+            auxiliary = delta if shared else torch.cat((auxiliary, votes), -1)
+        if arrived is not None and echo is not None and not self.training and learn:
+            metrics['levare_reprise_bias'] = echo[..., 8:8+len(KINDS)]
+            if hasattr(self, 'motion_reprise'):
+                metrics['levare_motion_bias'] = echo[..., :8]
         return dict(delta=delta, causal=auxiliary, metrics=metrics, choice=indices,
                     prepared=prepared, initial_choice=initial,
                     confidence=scores[..., -1].sigmoid(), active=active, close=close)

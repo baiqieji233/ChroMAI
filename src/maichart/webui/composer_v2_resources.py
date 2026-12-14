@@ -166,6 +166,29 @@ def _training_peak(config, vocab, parameters, trainable, batch, act_bytes, recom
             # The group projection feeds one full-width residual to the decoder.
             # Event-only features, alternatives and group state scale with events.
             group_elements = 2 * 96 * 8 + 3 * 32 + 4 * 96
+            if config.levare_reprise:
+                # Acoustic lookup lives on the CPU. Only the summary and the
+                # learned note biases are expanded per event on this device.
+                from maichart.levare.reprise import WIDTH as REPRISE_WIDTH
+                fields = REPRISE_WIDTH + (8 if config.levare_motion_reprise else 0)
+                extra += 4 * batch * (events + 1) * (5 * fields + 2 * 32)
+                if config.levare_response:
+                    from maichart.levare.responses import CHANNELS, LIMIT
+                    extra += sequence * (4 * CHANNELS + 16 * LIMIT)
+                if config.levare_partner:
+                    extra += sequence * (16 if config.levare_alignment else 8) * 4 * 4
+            if config.levare_phrasing:
+                # Budget by recording length. Features cover rests too and
+                # are shared by all decisions, not multiplied by tokens.
+                from maichart.levare.phrasing import FPS
+                seconds = 270 if long_batch else 150
+                extra += 4 * batch * seconds * FPS * 360
+                if config.levare_interval:
+                    from maichart.levare.intervals import COUNT
+                    # Dense acoustic features, event history and sparse
+                    # token-to-distance votes during backward propagation.
+                    extra += batch * seconds * FPS * 4 * 192
+                    extra += batch * events * COUNT * 4 * 160 + sequence * COUNT * 16
             extra += act_bytes * (sequence * width + batch * events * group_elements)
             if config.levare_preparation:
                 # Small pressure readouts reuse the encoded music. Additional

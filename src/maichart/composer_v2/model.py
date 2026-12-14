@@ -50,7 +50,32 @@ class ComposerV2Config:
     levare_author_context: bool = False
     levare_local_norm: bool = False
     levare_preparation: bool = False
+    levare_reprise: bool = False
+    levare_phrasing: bool = False
+    levare_motion_reprise: bool = False
+    levare_interval: bool = False
+    levare_response: bool = False
+    levare_partner: bool = False
+    levare_alignment: bool = False
+
     def __post_init__(self):
+        if type(self.levare_response) is not bool or self.levare_response and not self.levare_reprise:
+            raise ValueError('节奏与时长呼应需要先启用乐句呼应')
+        # Existing joint checkpoints already contain these four gains.
+        self.levare_response = self.levare_response or bool(self.levare_interval and self.levare_reprise)
+        if type(self.levare_partner) is not bool or self.levare_partner and not (
+                self.levare_motion_reprise and self.levare_response):
+            raise ValueError('双押配对需要相对走向和节奏呼应')
+        if type(self.levare_alignment) is not bool or self.levare_alignment and not self.levare_partner:
+            raise ValueError('整组走向需要启用双押配对')
+        if type(self.levare_interval) is not bool or self.levare_interval and not self.levare_phrasing:
+            raise ValueError('落音间隔预判需要采音与动作衔接')
+        if type(self.levare_motion_reprise) is not bool or self.levare_motion_reprise and not self.levare_reprise:
+            raise ValueError('相对走向需要先启用乐句呼应')
+        if type(self.levare_phrasing) is not bool or self.levare_phrasing and not self.levare_author_context:
+            raise ValueError('采音与动作衔接需要 Levare v2 的成稿记忆')
+        if type(self.levare_reprise) is not bool or self.levare_reprise and not self.levare_author_context:
+            raise ValueError('乐句呼应学习需要 Levare v2 的成稿记忆')
         if type(self.levare_preparation) is not bool or self.levare_preparation and not self.levare_author_context:
             raise ValueError('局部压力与铺垫学习需要新版 Levare v2 的成稿记忆')
         if type(self.levare_local_norm) is not bool or self.levare_local_norm and not self.levare_author_context:
@@ -134,6 +159,20 @@ class ComposerV2Config:
             value.pop('levare_local_norm')
         if not self.levare_preparation:
             value.pop('levare_preparation')
+        if not self.levare_reprise:
+            value.pop('levare_reprise')
+        if not self.levare_phrasing:
+            value.pop('levare_phrasing')
+        if not self.levare_motion_reprise:
+            value.pop('levare_motion_reprise')
+        if not self.levare_interval:
+            value.pop('levare_interval')
+        if not self.levare_response:
+            value.pop('levare_response')
+        if not self.levare_partner:
+            value.pop('levare_partner')
+        if not self.levare_alignment:
+            value.pop('levare_alignment')
         return value
     @classmethod
     def from_dict(cls,value):return cls(**{'condition_policy':'level_only_v1','sequence_policy':'window_v1','audio_layers':2,
@@ -953,6 +992,23 @@ class ComposerV2(nn.Module):
                 token=value.item()
             if token is not None and token not in self.intent.layout_input_ids:
                 intent_plan=None
+        # Disjoint rows. First Tap conditioning uses only the approach.
+        # Second Tap conditioning also sees the actual first Tap location.
+        def partner_rows():
+            partner = batch.get('levare_partner')
+            if partner is None or 'levare_group_step' in batch:
+                return partner
+            return partner[:, start:length]
+
+        def partner_bias(rows, ctx):
+            first = rows[..., 8:]
+            second = rows[..., :8]
+            extra = (torch.zeros_like(second) if ctx.get('mute_partner', False)
+                     else self.levare_group.partner(second))
+            if first.size(-1) and not ctx.get('mute_alignment', False):
+                extra = extra + self.levare_group.alignment(first)
+            return extra
+
         if button_queries is not None:
             queried=normalized[button_queries]
             logits=F.linear(queried,weight.index_select(0,self.rim_button_ids),
@@ -966,6 +1022,10 @@ class ComposerV2(nn.Module):
                 tap = value[button_queries].eq(self.group_tap_id)
                 moves = group_action[button_queries][..., :8] * tap[..., None]
                 logits = logits + strength * moves.to(logits.dtype)
+                pair = partner_rows()
+                if pair is not None:
+                    extra = partner_bias(pair[button_queries], cache)
+                    logits = logits + (strength * extra).to(logits.dtype)
             if intent_plan is not None and intent_plan.strength > 0.:
                 residual, strength = self.intent.residual(normalized, value, beats,
                     weight.index_select(0, self.rim_button_ids), intent_plan)
@@ -975,48 +1035,77 @@ class ComposerV2(nn.Module):
                 logits = logits + adjusted
             return logits
         loss_positions = batch.get('loss_positions') if not incremental else None
-        def score_rows(tensor):
-            if loss_positions is None:
-                return tensor
-            return tensor.flatten(0,1).index_select(0,loss_positions)
-        projected = score_rows(normalized)
-        logits=F.linear(projected,weight,self.output_bias)
-        if group_action is not None:
-            actions = score_rows(group_action)
-            if self.config.levare_author_context:
-                changes = actions.gather(-1, self.group_write_columns[score_rows(value)])
-            else:
-                # Preserve the original residual for older v2 checkpoints.
-                tap = score_rows(value).eq(self.group_tap_id)
-                moves = actions[..., :8] * tap[..., None]
-                changes = torch.cat((moves, actions[..., 8:]), -1).index_select(-1, self.group_columns)
-            logits.index_add_(-1, self.group_components, (strength * changes).to(logits.dtype))
-        if hand_bias is not None:
-            logits.index_add_(-1,self.hand_plan.ids,score_rows(hand_bias).index_select(-1,self.hand_plan.columns).to(logits.dtype))
-        if rim_features is not None:
-            rim_bias=self.spatial_history.rim_bias(projected,score_rows(rim_features)).to(logits.dtype)
-            logits.index_add_(-1,self.rim_button_ids,rim_bias)
-        if self.config.levare_phrase_codes:
-            bias = self.free_phrase_component_bias(beats, batch, cache)
-            if bias is not None:
-                logits.index_add_(-1, self.levare_phrase_components, score_rows(bias).to(logits.dtype))
-        if intent_plan is not None and intent_plan.strength > 0.:
-            candidates = self.intent.component_ids
-            residual, strength = self.intent.residual(normalized, value, beats,
-                weight.index_select(0, candidates), intent_plan)
-            residual = residual.to(logits.dtype)
-            logits.index_add_(-1, candidates, score_rows(residual))
-            intent_plan.record_execution(residual[:, -1], strength[:, -1])
-            if not use_cache:
-                cache['intent_execution'] = (strength.detach(), residual.detach().float().abs().mean(-1))
-        if hasattr(self, 'onset_readout') and batch.get('onset_strength', 1.) != 0:
-            from .onset_readout import apply_phase_evidence
-            if loss_positions is None:
-                logits = apply_phase_evidence(logits, cache['onset_scores'], batch['phase_queries_cpu'],
-                    self.phase_token_ids, start=start, strength=batch.get('onset_strength', 1.))
-            else:
-                logits = apply_phase_evidence(logits[None], cache['onset_scores'], batch.get('loss_phase_queries', ()),
-                    self.phase_token_ids, strength=batch.get('onset_strength', 1.))[0]
+
+        # Holding the decoder input fixed permits exact comparisons of
+        # alternative *output* advice without replaying every decoder layer.
+        # Capture is local to one explicit, non-streaming evaluation.
+        def readout(group_action, cache, strength):
+            def score_rows(tensor):
+                if loss_positions is None:
+                    return tensor
+                return tensor.flatten(0,1).index_select(0,loss_positions)
+            projected = score_rows(normalized)
+            logits=F.linear(projected,weight,self.output_bias)
+            if group_action is not None:
+                actions = score_rows(group_action)
+                if self.config.levare_author_context:
+                    changes = actions.gather(-1, self.group_write_columns[score_rows(value)])
+                else:
+                    # Preserve the original residual for older v2 checkpoints.
+                    tap = score_rows(value).eq(self.group_tap_id)
+                    moves = actions[..., :8] * tap[..., None]
+                    changes = torch.cat((moves, actions[..., 8:]), -1).index_select(-1, self.group_columns)
+                logits.index_add_(-1, self.group_components, (strength * changes).to(logits.dtype))
+                pair = partner_rows()
+                if pair is not None:
+                    extra = partner_bias(score_rows(pair), cache)
+                    logits.index_add_(-1, self.rim_button_ids, (strength * extra).to(logits.dtype))
+                routes = batch.get('levare_interval_routes')
+                if self.config.levare_interval and routes is not None:
+                    from maichart.levare.intervals import COUNT, add_evidence
+                    if 'levare_group_step' not in batch:
+                        routes = routes[:, start:length]
+                    add_evidence(logits, strength * actions[..., -COUNT:], score_rows(routes), self.interval_tokens)
+                response = batch.get('levare_response')
+                if response is not None and not cache.get('mute_time_reprise', False):
+                    if 'levare_group_step' not in batch:
+                        response = response[:, start:length]
+                    logits = self.levare_group.response(logits, score_rows(response), strength)
+            if hand_bias is not None:
+                logits.index_add_(-1,self.hand_plan.ids,score_rows(hand_bias).index_select(-1,self.hand_plan.columns).to(logits.dtype))
+            if rim_features is not None:
+                rim_bias=self.spatial_history.rim_bias(projected,score_rows(rim_features)).to(logits.dtype)
+                logits.index_add_(-1,self.rim_button_ids,rim_bias)
+            if self.config.levare_phrase_codes:
+                bias = self.free_phrase_component_bias(beats, batch, cache)
+                if bias is not None:
+                    logits.index_add_(-1, self.levare_phrase_components, score_rows(bias).to(logits.dtype))
+            if intent_plan is not None and intent_plan.strength > 0.:
+                candidates = self.intent.component_ids
+                residual, strength = self.intent.residual(normalized, value, beats,
+                    weight.index_select(0, candidates), intent_plan)
+                residual = residual.to(logits.dtype)
+                logits.index_add_(-1, candidates, score_rows(residual))
+                intent_plan.record_execution(residual[:, -1], strength[:, -1])
+                if not use_cache:
+                    cache['intent_execution'] = (strength.detach(), residual.detach().float().abs().mean(-1))
+            if hasattr(self, 'onset_readout') and batch.get('onset_strength', 1.) != 0:
+                from .onset_readout import apply_phase_evidence
+                if loss_positions is None:
+                    logits = apply_phase_evidence(logits, cache['onset_scores'], batch['phase_queries_cpu'],
+                        self.phase_token_ids, start=start, strength=batch.get('onset_strength', 1.))
+                else:
+                    logits = apply_phase_evidence(logits[None], cache['onset_scores'], batch.get('loss_phase_queries', ()),
+                        self.phase_token_ids, strength=batch.get('onset_strength', 1.))[0]
+            return logits
+
+        gain = strength if group_action is not None else 0.
+        if (not incremental and '_readout_probe' in cache and group_action is not None
+                and not self.training and not torch.is_grad_enabled()
+                and intent_plan is None and not self.config.levare_phrase_codes):
+            cache['_readout_probe'].update(context=signal[..., :self.config.d_model],
+                                             apply=readout, strength=gain)
+        logits = readout(group_action, cache, gain)
         if use_cache:
             state['length']=length;cache['decode_state']=state
         if decision_positions is not None:

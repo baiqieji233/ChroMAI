@@ -5,8 +5,9 @@ from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from maichart.composer_v2.song_package import write_generated_chart
-from maichart.event_timing import EventPoint, EventTempo
+from maichart.composer_v2.song_package import playable_head_flags, write_generated_chart
+from maichart.event_timing import EventPoint, EventTempo, parse_event_chart
+from maichart.generation.muri.parser import parse_markers
 from maichart.generation.playback_grid import PlaybackGridError
 
 
@@ -25,6 +26,25 @@ def check_packages(root):
         result = write_generated_chart(requested, points, package_audio=audio, **metadata)
         assert result == requested and chart.read_bytes() == result.read_bytes()
         assert track.read_bytes() == audio.read_bytes()
+
+    # A repeated head BREAK was accepted by our marker parser but rejected
+    # in the preview. Keep the distinct track BREAK and exact chart clock.
+    note = '6/2bxbv1b[4:3]'
+    normal = '6/2bxv1b[4:3]'
+    point = EventPoint(Fraction(1, 56), note)
+    for dest, music in ((root/'loose.txt', None), (requested, audio)):
+        result = write_generated_chart(dest, [point], package_audio=music, **metadata)
+        assert parse_event_chart(result, 5).points == [EventPoint(point.beat, normal)]
+    assert point.note_text == note and chart.read_bytes() == requested.read_bytes()
+    def actions(text):
+        markers, errors, _ = parse_markers('(120){4}' + text + ',E')
+        assert markers and not errors
+        return [tuple(m.get(k) for k in ('type', 'lane', 'head_break', 'head_ex',
+                    'track_break', 'slide_segment_keys', 'end_second')) for m in markers]
+    assert actions(note) == actions(normal)
+    assert playable_head_flags('8xbx-4[4:1]b*<6[8:1]/1xb') == '8xb-4[4:1]b*<6[8:1]/1xb'
+    for stable in ('2bxv1b[4:3]', '1b-5[8:1]b', '3x/3b', '2xhb[8:1]', 'A2b/1xx'):
+        assert playable_head_flags(stable) == stable
 
     old = root / 'existing'
     old.mkdir()

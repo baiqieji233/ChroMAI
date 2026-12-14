@@ -10,7 +10,7 @@ from maichart.composer_v2.model import ComposerV2, positions
 from .data import ACTION_ROLES, LIFT, MUSIC_DIM, RELATION_DIM, MAX_CHANGES, audio_evidence
 from .training_gru import TrainingGRU
 from .selection import ActionSelector, choose_actions
-from .sections import anchor_profile, edited_section_density, section_event_density
+from .sections import anchor_profile, edited_section_density, section_edges, section_event_density
 from .family import PHRASE_SELECTOR, PHRASE_WRITER, LEVARE_V2_FAMILY
 from .phrase_codes import CODE_COUNT, PhraseCodes, nucleus
 
@@ -81,7 +81,14 @@ class Levare(ComposerV2):
             from maichart.composer_v2.motion_writing import SHAPES
             self.levare_group = ConfigurationGroups(width, parallel_sweeps=config.levare_parallel_sweeps,
                                                     author_context=config.levare_author_context,
-                                                    preparation=config.levare_preparation)
+                                                    preparation=config.levare_preparation,
+                                                    reprise=config.levare_reprise, phrasing=config.levare_phrasing,
+                                                    motion_reprise=config.levare_motion_reprise,
+                                                    interval=config.levare_interval, response=config.levare_response,
+                                                    partner=config.levare_partner, alignment=config.levare_alignment)
+            if config.levare_interval or config.levare_response:
+                self.register_buffer('interval_tokens', torch.tensor([*codec.digits, codec.phase_id],
+                                     dtype=torch.long), persistent=False)
             components = {f'P:{i+1}': i for i in range(8)}
             components.update({f'N:{kind}': 8+i for i, kind in enumerate(KINDS)})
             components.update({f'S:{token}': 8+len(KINDS)+PATHS.index(shape)
@@ -92,6 +99,13 @@ class Levare(ComposerV2):
             self.register_buffer('group_columns', torch.tensor([c for _, c in pairs], dtype=torch.long),
                                  persistent=False)
             self.group_tap_id = codec.ids.get('N:tap', -1)
+            if config.levare_reprise:
+                self.register_buffer('reprise_kind_ids', torch.tensor(
+                    [codec.ids['N:' + name] for name in KINDS if 'N:' + name in codec.ids],
+                    dtype=torch.long), persistent=False)
+                self.register_buffer('reprise_kind_columns', torch.tensor(
+                    [i for i, name in enumerate(KINDS) if 'N:' + name in codec.ids],
+                    dtype=torch.long), persistent=False)
             if config.levare_author_context:
                 from .groups import writer_columns
                 self.register_buffer('group_write_columns', writer_columns(codec, [i for i, _ in pairs]),
@@ -324,6 +338,10 @@ class Levare(ComposerV2):
                     strength=importance.clamp_min(0.), active=active,
                     global_music=global_music, vectors=vectors, ops=ops, music_beats=batch['levare_music_beats'], repeat=batch['levare_music_repeat'],
                     code_scores=scores, mask=mask)
+        if self.config.levare_phrasing:
+            plan.update(self.levare_group.phrasing.plan(batch, vectors))
+        if self.config.levare_interval:
+            plan.update(self.levare_group.interval.plan(batch))
         if self.config.levare_preparation:
             # This path reads ONLY music and conditions, before any teacher
             # plans, sections or future chart events can enter a readout.
@@ -428,6 +446,10 @@ class Levare(ComposerV2):
         return cache
 
     def _plan_recording(self,batch,music,summary,seed,cache):
+        if self.config.family == LEVARE_V2_FAMILY and self.config.levare_action_selection:
+            # One address map for the section prior, movement and pressure.
+            # Keep the older families on their original aggregation path.
+            batch = dict(batch, levare_section_edges=section_edges(batch))
         if self.config.levare_action_selection and getattr(getattr(self,'intensity',None),'enhanced',False):
             rates=cache['curve_rates'][...,0].detach()
             if 'curve_edit' in batch:
@@ -1022,6 +1044,9 @@ class Levare(ComposerV2):
             if not self.training:
                 result['levare_group_choices'] = group_output['choice']
         plan = cache['levare_plan']
+        if self.config.levare_phrasing and 'levare_pulse_target' in batch:
+            from .phrasing import objective
+            result.update(objective(plan, batch, validation=not self.training))
         if self.config.levare_preparation and 'levare_prep_target' in batch:
             if not self.training and batch.get('levare_score_only'):
                 from .preparation import validation_totals
@@ -1127,7 +1152,11 @@ class Levare(ComposerV2):
                 metrics[name] = output[name].detach()
         if 'levare_pressure_mass' in output:
             metrics['levare_pressure_mass'] = output['levare_pressure_mass']
+        if 'levare_phrasing_mass' in output:
+            metrics['levare_phrasing_mass'] = output['levare_phrasing_mass']
         for name, strength in (('levare_pressure_loss', .06), ('levare_anticipation_loss', .04),
+                               ('levare_phrasing_loss', .10),
+                               ('levare_interval_loss', .04),
                                ('levare_preparation_loss', .04),
                                ('levare_audio_loss', .04), ('levare_plan_loss', .12), ('levare_writer_pair_loss', .06),
                                ('levare_selection_loss', .15),

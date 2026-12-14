@@ -29,6 +29,7 @@ AUTHOR_SCHEMA = 'levare_author_facts_v1'
 # Local receptive field, independent of musical boundaries. Active routes and
 # running history are carried separately for as long as they are relevant.
 HISTORY = 8
+LANDING_WIDTH = 6
 SHAPE = EVENT_FIELDS + ('clockwise', 'counterclockwise', 'distance', 'skip_distance',
                         'same_direction', 'axis_return', 'path_turn', 'path_segments')
 TIME = ('seconds_gap', 'beat_gap', 'tempo', 'beat_phase', 'wait', 'duration',
@@ -431,7 +432,7 @@ def _unpack(values, *, parallel_sweeps=False, author_context=False):
 def _landing_table(facts, times):
     # These fields describe the timestamp and *previous* open occupations.
     # Do not use any field computed from the new layout, path or duration.
-    values = np.zeros((len(times), 6), dtype=np.float32)
+    values = np.zeros((len(times), LANDING_WIDTH), dtype=np.float32)
     values[:-1, 0] = times[1:, 0]
     fields = ('seconds_gap', 'tempo', 'holding', 'waiting', 'tracing')
     values[:-1, 1:] = facts[HISTORY:, [INDEX[k] for k in fields]]
@@ -502,8 +503,36 @@ def group_item(rows, begin, end, clock, cursor, points, item, codec):
 class LevareV2Dataset(LevareDataset):
     parallel_sweeps = False
     author_context = False
+    reprise = False
+    phrasing = False
+    motion_reprise = False
+    interval = False
+    response = False
+    partner = False
+    alignment = False
 
-    def __init__(self, *args, parallel_sweeps=False, author_context=False, preparation=False, **kwargs):
+    def __init__(self, *args, parallel_sweeps=False, author_context=False, preparation=False,
+                 reprise=False, phrasing=False, motion_reprise=False, interval=False, response=False,
+                 partner=False, alignment=False, **kwargs):
+        if (reprise or phrasing) and not author_context:
+            raise ValueError('乐句呼应与采音学习需要 Levare v2 的成稿记忆')
+        self.reprise = reprise
+        if motion_reprise and not reprise:
+            raise ValueError('相对走向需要先启用乐句呼应')
+        self.motion_reprise = motion_reprise
+        self.phrasing = phrasing
+        if interval and not phrasing:
+            raise ValueError('落音间隔预判需要采音与动作衔接')
+        self.interval = interval
+        if response and not reprise:
+            raise ValueError('节奏与时长呼应需要先启用乐句呼应')
+        self.response = response or interval and reprise
+        if partner and not (motion_reprise and self.response):
+            raise ValueError('双押配对需要相对走向和节奏呼应')
+        self.partner = partner
+        if alignment and not partner:
+            raise ValueError('整组走向需要启用双押配对')
+        self.alignment = alignment
         if preparation and not author_context:
             raise ValueError('局部压力与铺垫学习需要 Levare v2 成稿记忆')
         self.preparation = preparation
@@ -579,6 +608,13 @@ class LevareV2Dataset(LevareDataset):
             return AUTHOR_SCHEMA
         return PARALLEL_SCHEMA if self.parallel_sweeps else SCHEMA
 
+    def stream_music(self, song):
+        evidence = super().stream_music(song)
+        if self.phrasing and 'levare_pulse' not in evidence:
+            from .phrasing import listen
+            evidence['levare_pulse'], evidence['levare_pulse_beats'] = listen(song, getattr(self, 'cache_dir', None))
+        return evidence
+
     def _preparation_examples(self, song, facts, starts, times, queries):
         from .pressure import RESPONSE, TARGET_WIDTH, VERSION, targets
         identity = (self.evidence_version, self.group_schema, REFERENCE_COMMIT, song.chart_sha256,
@@ -614,11 +650,25 @@ class LevareV2Dataset(LevareDataset):
                 starts = movement_starts(facts, _quality_curve(song, times) > 0)
                 extra = (self._preparation_examples(song, facts, starts, times, item['levare_prep_seconds'].numpy())
                          if self.preparation else None)
-                self._start_targets[slot] = (starts, extra)
+                pulse = None
+                if self.phrasing:
+                    from .phrasing import teacher
+                    pulse = teacher(self, song, facts, times, _quality_curve)
+                held_out = None
+                if self.score_only:
+                    from .continuity import markers
+                    held_out = markers(song, facts, self.codec, 0, len(song.points), _quality_curve)
+                self._start_targets[slot] = (starts, extra, pulse, held_out)
                 if len(self._start_targets) > 64:
                     self._start_targets.popitem(last=False)
             self._start_targets.move_to_end(slot)
-            starts, extra = self._start_targets[slot]
+            starts, extra, pulse, held_out = self._start_targets[slot]
+            if self.score_only and held_out is not None:
+                item['levare_validation_marks'] = held_out[begin:self.ranges[index]]
+            if pulse is not None:
+                item['levare_pulse_target'] = pulse
+                if self.score_only:
+                    item['levare_pulse_chart'] = slot
             item['levare_starts'] = torch.from_numpy(starts[begin:self.ranges[index]])
             if extra is not None:
                 item['levare_prep_target'] = torch.from_numpy(extra['pressure'])
@@ -736,6 +786,30 @@ class LevareV2Dataset(LevareDataset):
                     width = PARALLEL_WIDTH if self.parallel_sweeps else WIDTH
                     rows = np.empty((0, width + (AUTHOR_WIDTH if self.author_context else 0)), dtype=np.float16)
         group_item(rows, begin, begin + len(target), song.clock, cursor, full, item, self.codec)
+        if self.interval and target:
+            from .intervals import attach
+            attach(item, self.codec, full, begin, cursor)
+        if self.reprise:
+            from .reprise import prefix, table
+            if target:
+                # The time decision and its musical read travel together,
+                # including row selection, masking and CUDA graph replay.
+                lo = max(0, begin-1) if self.response else begin
+                evidence = table(self, song, full, rows, lo, begin + len(target))
+                if self.response:
+                    from . import responses
+                    responses.attach(item, self.codec, full, begin, evidence[:, -responses.WIDTH:])
+                    evidence = evidence[begin-lo:, :-responses.WIDTH]
+                if self.partner:
+                    from . import partners
+                    fields = partners.columns(self.alignment)
+                    partners.attach(item, self.codec, evidence[:, -fields:])
+                    evidence = evidence[:, :-fields]
+                extra = torch.zeros((len(target) + 1, evidence.shape[-1]))
+                extra[:-1] = torch.from_numpy(evidence)
+                item['levare_landing'] = torch.cat((item['levare_landing'], extra), -1)
+            elif '_group_snapshot' in item:
+                item['_reprise_prefix'] = prefix(self, song, full, rows)
         # Never condition the v2 automatic proposal on a future chart curve.
         item['curve_teacher_allowed'] = False
         return item
@@ -744,9 +818,17 @@ class LevareV2Dataset(LevareDataset):
 class StreamingGroups:
     """One preparation per event and a cheap re-rank at its actual timestamp."""
 
-    def __init__(self, snapshot, codec, clock, module, batch, plan, runtime=None):
+    def __init__(self, snapshot, codec, clock, module, batch, plan, runtime=None, reprise_prefix=None):
         self.codec, self.clock = codec, clock
         self.module, self.batch, self.plan = module, batch, plan
+        self.reprise = None
+        if hasattr(module, 'reprise'):
+            from .reprise import RepriseMemory
+            if reprise_prefix is None:
+                raise ValueError('乐句呼应缺少当前候选的音乐和成稿记录')
+            self.reprise = RepriseMemory(clock, reprise_prefix, motion=hasattr(module, 'motion_reprise'),
+                                         partner=hasattr(module, 'partner'), alignment=hasattr(module, 'alignment'),
+                                         codec=codec)
         self.snapshots = [snapshot]
         self.rows = [batch['levare_group_facts']]
         self.accelerate = getattr(runtime, 'group_step', None) if module.author_context else None
@@ -775,7 +857,10 @@ class StreamingGroups:
         integer = int(''.join(self.codec.digits[k] for k in stamp[1:-2]))
         beat = integer + self.codec.phases[stamp[-1]]
         facts = self.rows[-1]
-        inputs = facts.new_tensor([[_arrival_at(self.snapshots[-1], beat, self.clock)]])
+        arrival = _arrival_at(self.snapshots[-1], beat, self.clock)
+        if self.reprise is not None:
+            arrival.extend(self.reprise.at(beat))
+        inputs = facts.new_tensor([[arrival]])
         prepared = self.preparations[-1]
         fast = (self.accelerate(self.module, self.plan, self.batch, (facts, inputs, *prepared), arriving=True)
                 if self.accelerate else None)
@@ -789,6 +874,8 @@ class StreamingGroups:
         if end > len(target) or self.tokens != tuple(target[:end]):
             while self.ends[-1] and tuple(target[:self.ends[-1]]) != self.tokens[:self.ends[-1]]:
                 self.snapshots.pop()
+                if self.reprise is not None:
+                    self.reprise.pop()
                 self.rows.pop()
                 self.writes.pop()
                 self.preparations.pop()
@@ -808,6 +895,8 @@ class StreamingGroups:
             self.ends.append(i + 1)
             self.tokens = tuple(target[:i+1])
             self.snapshots.append(state)
+            if self.reprise is not None:
+                self.reprise.append(event.beat, row, event)
             recent = self.rows[-1]
             values = torch.from_numpy(row).to(device=recent.device, dtype=recent.dtype, non_blocking=True)
             facts = torch.cat((recent[:, 1:], values[:recent.size(-1)].view(1, 1, -1)), dim=1)
@@ -841,12 +930,28 @@ class StreamingGroups:
 
 
 @torch.no_grad()
-def report_groups(points, clock, model, plan, options):
+def report_groups(points, clock, model, plan, options, *, dataset=None, song=None):
     """Score only the retained chart, excluding failed drafts and retries."""
     enabled = (options.get('intent_mode', 'auto') == 'auto' and options.get('intent_strength', 1.) > 0
                and plan is not None and options.get('group_ready', True))
     result = dict(enabled=enabled, events=len(points), recognized=0, overlapping=0,
                   changes=0, mean_confidence=0.)
+    if hasattr(model.levare_group, 'phrasing'):
+        result['phrasing'] = dict(enabled=bool(enabled and int(model.levare_group.phrasing.updates) > 0),
+                                 forecasts=int(torch.isfinite(plan['pulse_grid']).sum()) if enabled else 0)
+        if hasattr(model.levare_group, 'interval'):
+            result['phrasing']['interval_enabled'] = bool(enabled and model.levare_group.interval.gain != 0)
+    if hasattr(model.levare_group, 'reprise'):
+        result['reprise'] = dict(enabled=bool(enabled and torch.count_nonzero(model.levare_group.reprise.slopes)),
+                                 replay_mean_peak_bias=0.)
+        if hasattr(model.levare_group, 'response'):
+            result['reprise']['time_enabled'] = bool(enabled and torch.count_nonzero(model.levare_group.response.gain))
+        if hasattr(model.levare_group, 'motion_reprise'):
+            result['reprise']['motion_enabled'] = bool(enabled and model.levare_group.motion_reprise.gain != 0)
+        if hasattr(model.levare_group, 'partner'):
+            result['reprise']['partner_enabled'] = bool(enabled and model.levare_group.partner.gain != 0)
+        if hasattr(model.levare_group, 'alignment'):
+            result['reprise']['alignment_enabled'] = bool(enabled and model.levare_group.alignment.gain != 0)
     if not enabled or not points:
         return result
     sections = None
@@ -864,6 +969,24 @@ def report_groups(points, clock, model, plan, options):
         query['levare_author'] = torch.from_numpy(facts[HISTORY-1:, PARALLEL_WIDTH:])[None].to(device)
         landing = _landing_table(facts, np.asarray(stamps, np.float32))
         query['levare_landing'] = torch.from_numpy(landing)[None].to(device)
+        if hasattr(model.levare_group, 'reprise'):
+            from .reprise import table
+            # Re-read the retained chart. This diagnostic describes a soft
+            # score on replay, not the number of sampling decisions changed.
+            data = table(dataset, song, points, observed, 0, len(points))
+            if hasattr(model.levare_group, 'response'):
+                from . import responses
+                data = data[:, :-responses.WIDTH]
+            if hasattr(model.levare_group, 'partner'):
+                from . import partners
+                data = data[:, :-partners.columns(hasattr(model.levare_group, 'alignment'))]
+            x = torch.from_numpy(data).to(device=device, dtype=torch.float32)
+            bias = model.levare_group.reprise_bias(x) * float(options.get('intent_strength', 1.))
+            if hasattr(model.levare_group, 'motion_reprise'):
+                result['reprise']['replay_mean_motion_bias'] = float(bias[:, :8].abs().amax(-1).mean())
+            result['reprise']['replay_mean_peak_bias'] = float(bias.abs().amax(-1).mean())
+            extra = torch.nn.functional.pad(x, (0, 0, 0, 1))[None]
+            query['levare_landing'] = torch.cat((query['levare_landing'], extra), -1)
     groups = model.levare_group(query, plan)
     confidence = groups['confidence'][0, :-1]
     # Soft slot activations can all be near 0.5 during a short fine-tune.

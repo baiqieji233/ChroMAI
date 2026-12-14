@@ -19,7 +19,7 @@
       self_refine:"v2GenerateSelfRefine", levare_review:"v2GenerateLevareReview", configuration_recovery:"v2GenerateConfigurationRecovery",
       reference_selection:"v2GenerateReferenceSelection", reference_strength:"v2GenerateReferenceStrength",
       recent_configuration_strength:"v2GenerateRecentConfigurationStrength", eos_suppression:"v2GenerateEosSuppression",
-      recover_music_gaps:"v2GenerateRecoverMusicGaps",
+      recover_music_gaps:"v2GenerateRecoverMusicGaps", levare_pace_review:"v2GenerateLevarePaceReview",
     },
     "节拍与检查": {
       tempo_detection:"v2GenerateTempoDetection", tempo_octave_policy:"v2GenerateTempoOctavePolicy", downbeat_alignment:"v2GenerateDownbeatAlignment",
@@ -63,6 +63,7 @@
   const legacyDraftFields = new Set(["phrase_beats", "phrase_commit_beats", "self_refine"]);
   const levareOnly = new Set(["levare_review", "intent_temperature", "intent_top_p"]);
   function appliesToFamily(key, family, value) {
+    if (key === 'levare_pace_review') return family === 'levare_v2';
     if (family === "levare_v2" && key === "intent_mode" && value === "learned") return false;
     return ["levare_v1", "levare_v2"].includes(family) ? !legacyDraftFields.has(key) :
       !levareOnly.has(key) && !(key === "intent_mode" && value === "learned");
@@ -150,6 +151,11 @@
     for (const id of state.layers) { const p = preset(id); if (p) add(p.values,"全批 · "+p.name); }
     for (const id of song?.layers || []) { const p = preset(id); if (p) add(p.values,"单曲 · "+p.name); }
     add(song?.overrides, "单曲手动");
+    // Apply this dependency after all overrides, keeping saved values intact.
+    if (values.levare_pace_review && values.intent_mode === "off") {
+      values.levare_pace_review = false;
+      source.levare_pace_review = "随关闭构思暂停";
+    }
     return {values, source};
   }
   function request() {
@@ -541,9 +547,10 @@
       if (input.type==="checkbox") input.checked=value;
       else input.value=value ?? "";
     }
-    const deferred = new Set(["parallel","phrase_rank_policy","reuse_candidate_phrase"]);
+    const deferred = new Set(["parallel","phrase_rank_policy","reuse_candidate_phrase","levare_pace_review"]);
     for (const [key,value] of Object.entries(values)) if (!deferred.has(key)) apply(key,value);
-    updateV2BatchControls();
+    if (Object.hasOwn(values, "intent_mode")) updateFamilyFields();
+    else updateV2BatchControls();
     for (const key of deferred) if (Object.hasOwn(values,key)) apply(key,values[key]);
     updateV2ConditionControls();
     markActivePresetChip("data-v2-gen-preset","");

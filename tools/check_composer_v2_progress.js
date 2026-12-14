@@ -75,6 +75,11 @@ assert.match(levare.note,/分项分母不能相加/);
 const multi = view({status:'completed', result:{
   model_family:'levare_v2', composer_v2_stage:'training',
   composer_v2_checkpoint_validation:{...rows[1],
+    validation_continuity:{
+      clock:{hits:33,count:40},clock_kept:{hits:16,count:20},clock_changed:{hits:1,count:5},
+      kind:{hits:30,count:41},kind_kept:{hits:8,count:9},kind_changed:{hits:0,count:0},
+      clock_and_kind:{hits:24,count:40},
+    },
     validation_pressure_mae:1.7,validation_pressure_direction:.65,
     validation_pressure_flat:.15,validation_pressure_opposite:.2,
     validation_pressure_prior_mae:2.,validation_pressure_prior_direction:.55,
@@ -88,6 +93,11 @@ const multi = view({status:'completed', result:{
     levare_losses:{levare_group_loss:.51,levare_pressure_loss:.17,levare_preparation_loss:.25}},
 }});
 assert.equal(card(multi,'双押同向位移'),'认出 5 / 5，误报 1');
+assert.equal(card(multi,'完整拍位'),'82.5%（33/40）');
+assert.equal(card(multi,'等间隔后变节奏'),'20.0%（1/5）');
+assert.equal(card(multi,'打破前面规律的类型'),'本次没有可核对位置');
+assert.equal(card(multi,'拍位与起手类型都对'),'60.0%（24/40）');
+assert.ok(!levare.cards.some(([title])=>title.includes("跟随与变化")));
 assert.equal(card(multi,'铺垫写法选择损失'),'0.2500');
 assert.equal(card(multi,'验证压力误差（加权音符 / 秒）'),'1.7000');
 assert.equal(card(multi,'验证明显起伏方向命中率'),'65.0%');

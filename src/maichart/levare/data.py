@@ -533,7 +533,7 @@ class LevareDataset(StreamDataset):
         if not hasattr(self, '_evidence_cache'):
             self._evidence_cache = OrderedDict()
         key = song.stream_cache_key or (str(song.audio_path), id(song.audio))
-        if self.preparation and not song.stream_cache_key:
+        if (self.preparation or getattr(self, 'phrasing', False)) and not song.stream_cache_key:
             # Preflight and held-out data can share a recording across
             # difficulties before the stream cache key has been installed.
             # The audio-only index can be reused, the mapped beats cannot.
@@ -802,6 +802,8 @@ class LevareDataset(StreamDataset):
 
 
 def collate_evidence(items, output):
+    if 'levare_pulse_chart' in items[0]:
+        output['levare_pulse_chart'] = tuple(it['levare_pulse_chart'] for it in items)
     if 'levare_pressure_chart' in items[0]:
         output['levare_pressure_chart'] = tuple(it['levare_pressure_chart'] for it in items)
     if 'levare_phrase_foil' in items[0]:

@@ -13,10 +13,30 @@ PHRASE_WRITER = 'levare_phrase_writer'
 PHRASE_SELECTOR = 'levare_phrase_selector'
 PHRASE_SCOPES = (PHRASE_WRITER, PHRASE_SELECTOR)
 
+# The same names identify configuration fields, optimizer blocks, state
+# dict prefixes and the individual versioned entries in training contracts.
+MUSIC_MODULES = {
+    'reprise': '乐句呼应学习',
+    'phrasing': '采音与动作衔接',
+    'motion_reprise': '乐句呼应的相对走向',
+    'interval': '落音间隔预判',
+    'response': '节奏与时长呼应',
+    'partner': '双押配对',
+    'alignment': '整组走向',
+}
+
+
+def music_policies():
+    """Keep model imports out of the default configuration-only path."""
+    from . import intervals, partners, phrasing, relative_motion, reprise, responses
+    return dict(reprise=reprise.POLICY, phrasing=phrasing.POLICY, motion_reprise=relative_motion.POLICY,
+                interval=intervals.POLICY, response=responses.POLICY, partner=partners.POLICY,
+                alignment=relative_motion.SEQUENCE_POLICY)
+
 
 def group_options(config):
     """Both preview and sampling construct datasets without calling __init__."""
-    return {name: True for name in ('parallel_sweeps', 'author_context', 'preparation')
+    return {name: True for name in ('parallel_sweeps', 'author_context', 'preparation', *MUSIC_MODULES)
             if getattr(config, 'levare_' + name, False)}
 
 

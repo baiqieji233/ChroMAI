@@ -4,7 +4,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .data import ACTION_ROLES, HOLD, LIFT, MAX_CHANGES, SLIDE, SWEEP
-from .sections import PROFILE, SectionIntent, anchor_profile
+from .sections import PROFILE, SectionIntent, anchor_profile, ordered_section_sum
 
 
 class ActionSelector(nn.Module):
@@ -47,8 +47,12 @@ class ActionSelector(nn.Module):
         occurrence = self.occurrence(encoding).float()
         section = batch['levare_music_section']
         dest = section[..., None].expand_as(local)
-        count = local.new_zeros(section.shape).scatter_add(1, section, valid.float()).clamp_min(1)
-        means = torch.zeros_like(local).scatter_add(1, dest, local * valid[..., None]) / count[..., None]
+        edges = batch.get('levare_section_edges')
+        if edges is not None:
+            means = ordered_section_sum(local, edges) / edges.diff(dim=1).clamp_min(1)[..., None]
+        else:
+            count = local.new_zeros(section.shape).scatter_add(1, section, valid.float()).clamp_min(1)
+            means = torch.zeros_like(local).scatter_add(1, dest, local * valid[..., None]) / count[..., None]
         whole = (profile * valid[..., None]).sum(1, keepdim=True) / valid.sum(1)[:, None, None].clamp_min(1)
         # The broad preference has to pass through the learned passage
         # description. Individual landmarks can still depart from it.

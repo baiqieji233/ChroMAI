@@ -48,6 +48,22 @@ def check(root):
     assert config.levare_parallel_sweeps
     assert config.levare_author_context
     assert config.levare_preparation
+    assert not config.levare_reprise
+    echo, _, size, _ = api._estimate_model(dict(settings, levare_reprise='on'), 'fresh')
+    assert echo.levare_reprise and size == parameters + 32
+    turn, _, size, _ = api._estimate_model(dict(settings, levare_reprise='motion'), 'fresh')
+    assert turn.levare_reprise and turn.levare_motion_reprise and size == parameters + 33
+    for option, delta in [('rhythm', 36), ('full', 37), ('paired', 39)]:
+        cfg, _, size, _ = api._estimate_model(dict(settings, levare_reprise=option), 'fresh')
+        assert cfg.levare_reprise and cfg.levare_response and not cfg.levare_phrasing
+        assert cfg.levare_motion_reprise == (option != 'rhythm') and size == parameters + delta
+        assert cfg.levare_partner == cfg.levare_alignment == (option == 'paired')
+    pulse, _, size, _ = api._estimate_model(dict(settings, levare_phrasing='on', levare_reprise='on'), 'fresh')
+    assert pulse.levare_phrasing and pulse.levare_reprise
+    assert size == sum(p.numel() for p in build_model(pulse, codec).parameters())
+    distance, _, size, _ = api._estimate_model(dict(settings, levare_phrasing='interval'), 'fresh')
+    assert distance.levare_interval and distance.levare_phrasing and not distance.levare_reprise
+    assert size == sum(p.numel() for p in build_model(distance, codec).parameters())
     assert not api._estimate_model(dict(settings, levare_preparation='off'), "fresh")[0].levare_preparation
     assert config.levare_local_norm
     old = dict(config.to_dict(), family="levare_v1", intensity_policy="rate_curve_v1")
@@ -70,11 +86,17 @@ def check(root):
                 payload["levare_preparation"] = "on"
                 assert api._estimate_model(payload, mode)[2] == parameters
                 assert not api._estimate_model(payload, mode)[0].levare_local_norm
+                payload['levare_reprise'] = 'motion'
+                payload['levare_phrasing'] = 'interval'
             api.start_train(handler, payload, runtime=runtime)
             args, kwargs = runtime._run_subprocess_task.call_args
             cli = train.parser().parse_args(args[1][2:])
             assert cli.validation_every_saves == cadence
             assert cli.levare_preparation == ('on' if mode == 'finetune' else 'auto')
+            assert cli.levare_reprise == ('motion' if mode == 'finetune' else 'auto')
+            assert cli.levare_phrasing == ('interval' if mode == 'finetune' else 'auto')
+            assert args[0].result["effective_settings"]["levare_phrasing"] == ('interval' if mode == 'finetune' else 'off')
+            assert args[0].result["effective_settings"]["levare_reprise"] == ('motion' if mode == 'finetune' else 'off')
             assert args[0].result["effective_settings"]["levare_preparation"] == 'on'
             assert cli.family == "levare_v2" and cli.timing_recovery == "off"
             assert cli.slide_route_learning == "route_mix_v1" and cli.intensity_curve == config.intensity_policy
@@ -103,6 +125,19 @@ def check(root):
             cli = generate.parser().parse_args(args[2:])
             assert cli.family == "levare_v2" and cli.song_package
             assert cli.strict_inner == effective["strict_inner"] == mode
+            assert not cli.levare_pace_review
+        inspection['generation_capabilities'] = {'levare_pace_review': True}
+        entries = [dict(id=str(j), settings=dict(options, **patches)) for j, patches in enumerate((
+            dict(levare_pace_review=True), dict(levare_pace_review='yes'),
+            dict(levare_pace_review=True, intent_mode='off')))]
+        rows, commands = generation_queue._prepare(dict(songs=entries), runtime)
+        assert len(commands) == 1 and [r['status'] for r in rows[1:]] == ['invalid', 'invalid']
+        args, effective, _ = commands[0]
+        assert generate.parser().parse_args(args[2:]).levare_pace_review
+        assert effective['levare_pace_review'] is True
+        inspection['generation_capabilities'] = {}
+        rows, commands = generation_queue._prepare(dict(songs=entries[:1]), runtime)
+        assert not commands and rows[0]['status'] == 'invalid'
 
 
 if __name__ == "__main__":

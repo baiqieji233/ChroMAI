@@ -176,6 +176,7 @@ class EventSampler(WindowSampler):
             and getattr(args,'_candidate_audit_active',True))
         self.last_probability_event=None;self._probability=None
         self._group_snapshot = item.get('_group_snapshot')
+        self._reprise_prefix = item.get('_reprise_prefix')
         self._reset_query_buffers()
         self.args=args;self._active_guard=None;self._forward_cache=None
         self.condition_guidance=getattr(song,'_condition_guidance',None)
@@ -200,7 +201,8 @@ class EventSampler(WindowSampler):
             from maichart.levare.group_data import StreamingGroups
             self._group_timeline = StreamingGroups(self._group_snapshot, self.codec, self.song.clock,
                                                     self.model.levare_group, self.batch, self.cache['levare_plan'],
-                                                    getattr(self.model, '_decoder_runtime', None))
+                                                    getattr(self.model, '_decoder_runtime', None),
+                                                    getattr(self, '_reprise_prefix', None))
         self._committed_query=None
         self._step_music=None
         self._clock_states=[];self._clocks=[]
@@ -336,7 +338,7 @@ class EventSampler(WindowSampler):
         # the next one. Its sampling temperature, grammar and RNG still apply.
         self._committed_query=(tuple(target),self.cache['decode_state'],logits)
         return self._read_committed_hands(len(self.prefix)+len(target)-1)
-    def next(self,target,allowed,*,action=False,condition_greedy=False):
+    def next(self,target,allowed,*,action=False,condition_greedy=False,virtual_phase=False):
         if getattr(self,'progress',None) is not None:self.progress.pulse()
         if len(target)>=self.max_tokens//2:raise RefreshContext('Component budget reached inside next event')
         restart=getattr(self,'_restart_close',None)
@@ -439,6 +441,12 @@ class EventSampler(WindowSampler):
                     temperature=1. if temperature else 0.
         else:
             logits=guided
+        if action and getattr(self, 'pace_opening', None) and target[-1] in self.codec.phases:
+            # Only a private, already time-anchored comparison uses this.
+            # Rerank one kind, not its pad, path, duration or the rest of the run.
+            self.pace_opening(self.codec, logits, allowed)
+            self.pace_opening = None
+            temperature = 0.
         if restart is not None and restart in allowed:
             retry_action=logits.numel()
             logits=torch.cat((logits,logits[restart:restart+1]))
@@ -448,6 +456,12 @@ class EventSampler(WindowSampler):
                 if tree is not None:tree.reject([*relative,restart])
                 self.retry_stats['preclose_replans']=self.retry_stats.get('preclose_replans',0)+1
                 raise GrammarDeadEnd(dict(**self.proposal_scope,reason='proven_conflict_replan'))
+        elif virtual_phase:
+            token=_sample(logits,allowed,generator,temperature,top_p,virtual_stop=self.codec.phase_id)
+            if token == self.codec.phase_id:
+                # A request to close an impossible integer is routed back to
+                # the timing search. It is never an emitted or audited token.
+                return token
         else:
             token=_sample(logits,allowed,generator,temperature,top_p)
         if getattr(self,'_probability',None) is not None:
@@ -551,6 +565,15 @@ class EventSampler(WindowSampler):
                 query['hand_snapshot'] = self._hand_timeline.states[-1].row
         if self._group_timeline is not None and layout_history is None:
             query['levare_group_step'] = self._group_timeline.read(target, len(self.prefix), start)
+            if getattr(self.model.config, 'levare_interval', False):
+                from maichart.levare.intervals import stream
+                query['levare_interval_routes'] = stream(self._group_timeline, target, len(self.prefix), start, self.device)
+            if hasattr(self.model.levare_group, 'response'):
+                from maichart.levare import responses
+                query['levare_response'] = responses.stream(self._group_timeline, target, len(self.prefix), start, self.device)
+            if hasattr(self.model.levare_group, 'partner'):
+                from maichart.levare import partners
+                query['levare_partner'] = partners.stream(self._group_timeline, target, len(self.prefix), start, self.device)
         else:
             query['levare_skip_groups'] = True
         query.update(self._music_inputs(clocks,start,query.get('single_step_clock')))
@@ -675,7 +698,10 @@ class EventSampler(WindowSampler):
             boundary_prefix = self.codec._time(Fraction(boundary_beat))[:-1]
         else:
             boundary_prefix = None
+        config = getattr(getattr(self, 'model', None), 'config', None)
+        check_integer = getattr(config, 'family', None) == LEVARE_V2_FAMILY
         reselecting = False
+        earlier_branch = False
         time = []
         while not time or time[-1] not in self.codec.phases:
             choices = self.codec.time_choices(time, lower, upper)
@@ -684,7 +710,16 @@ class EventSampler(WindowSampler):
             if not time and not review_stop and (bounds or reselecting or not getattr(self,'retry_allow_eos',True)) and self.codec.at_id in choices:
                 allowed = tuple(t for t in allowed if t != self.codec.eos_id)
             draw_choices = allowed
-            if time == boundary_prefix:
+            # e.g. after beat 6, '4' is a valid prefix of '40' but cannot
+            # end here. Forcing an extra digit would convert a request for
+            # beat 4 into a long rest. Preserve the competing stop decision
+            # if a different prefix could still be chosen. A guard excluding
+            # a phase for physical reasons is never relaxed here.
+            short_number = (check_integer and earlier_branch and time[-1] in self.codec.digits
+                            and self.codec.phase_id not in choices and bool(allowed))
+            if short_number:
+                draw_choices = (*allowed, self.codec.phase_id)
+            elif time == boundary_prefix:
                 # The first audible beat may contain both silent and audible
                 # phases. Let the model propose its usual phase first, so a
                 # credible pickup survives. If there is nowhere else to put
@@ -700,20 +735,27 @@ class EventSampler(WindowSampler):
                     if fg is not None:
                         draw_choices = fg.filter_time_choices(draw_choices, time, before_boundary, upper)
             self._free_choices = draw_choices
-            if at_silence_boundary:
+            if time and len(allowed) > 1:
+                earlier_branch = True
+            if short_number:
+                token = self.next(target + time, draw_choices, condition_greedy=True, virtual_phase=True)
+            elif at_silence_boundary or reselecting:
                 token = self.next(target + time, draw_choices, condition_greedy=True)
             else:
                 token = self.next(target + time, draw_choices)
-            if token not in allowed and time == boundary_prefix:
+            if token not in allowed and (time == boundary_prefix or short_number):
                 # Close only this integer beat. Its decimal extensions stay
                 # available, with the original probability of reaching them.
-                self._retry_tree.reject(time)
-                self.retry_stats['opening_silence_replans'] = self.retry_stats.get('opening_silence_replans', 0) + 1
+                if not self._retry_tree.reject([*time, token] if short_number else time):
+                    raise RetrySpaceExhausted('Timing closure was already ruled out')
+                name = 'numeric_replans' if short_number else 'opening_silence_replans'
+                self.retry_stats[name] = self.retry_stats.get(name, 0) + 1
                 self._rewind(target)
                 if self._probability is not None:
                     self._probability = type(self._probability)()
                 time = []
                 reselecting = True
+                earlier_branch = False
                 continue
             time.append(token)
             if token == self.codec.eos_id:
@@ -757,13 +799,18 @@ class EventSampler(WindowSampler):
             if guidance is not None:
                 self._peak_context=guidance.timing(after,end)
             bounds = review_bounds if review_bounds is not None else getattr(self,'_gap_bounds',None)
+            numeric_before = getattr(self, 'retry_stats', {}).get('numeric_replans', 0)
             time = self._sample_time(target, after, end, bounds, fg, review_stop=review_stop)
             recovery = getattr(self, 'gap_recovery', None)
             if recovery is not None and bounds is None:
                 proposed = None if time == [self.codec.eos_id] else self._time_beat(time)
                 prefix = getattr(self._active_guard,'prefix', ())
                 occupied = max((finish for _, _, finish, sustained in prefix if sustained), default=0.)
-                bounds = recovery.window(after, proposed, end, occupied)
+                # Do not infer an accidental gap from its length alone. The
+                # timing search must actually have rejected an out-of-range
+                # number on this proposal, unless full gap recovery is on.
+                retried = getattr(self, 'retry_stats', {}).get('numeric_replans', 0) > numeric_before
+                bounds = recovery.window(after, proposed, end, occupied, numeric_retry=retried)
                 if bounds:
                     choices = self.codec.time_choices([], *bounds)
                     available = fg.filter_time_choices(choices, [], *bounds) if fg is not None else choices
@@ -1060,6 +1107,8 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         action_seed=rng.initial_seed() ^ 0x9E3779B97F4A7C15
         sampler_options['action_generator']=torch.Generator(device=device).manual_seed(action_seed)
     omitted_history=frozenset()
+    pace_review = None
+    try_pace = getattr(args, 'levare_pace_review', False)
     gap_recovery = None
     repair_gaps = getattr(args,'recover_music_gaps',False)
     check_ending = (getattr(config, 'levare_author_context', False) and getattr(args, 'levare_review', True)
@@ -1102,6 +1151,9 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
             sampler=make_sampler(points);target=[];committed_in_context=0;refreshes+=1
             if levare and levare_plan is None:
                 levare_plan = getattr(sampler, 'cache', {}).get('levare_plan')
+                if try_pace:
+                    from maichart.levare.pace_review import PaceReview
+                    pace_review = PaceReview.from_plan(clock, dataset.intensity_profile, levare_plan)
             if dataset.structure_policy!='off' or dataset.reference_selection=='aligned':references.append(sampler.reference)
             elif levare and hasattr(sampler, 'reference'):
                 references.append(sampler.reference)
@@ -1370,6 +1422,38 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
             actual=[*target,*encoded]
             previous=points[-2] if len(points)>1 else None
             committed_hands[point.beat]=(point,point.note_text,previous,sampler.committed_hands(actual))
+        if pace_review is not None:
+            if history_edited or accepted_omissions or omitted_history or bypassed_events or downgraded_or_skipped:
+                pace_review.reset()
+                pivot = None
+            else:
+                pivot = pace_review.observe(points)
+            if pivot is not None:
+                revision = pace_review.reconsider(points, pivot, end=end, make_sampler=make_sampler,
+                    new_guard=lambda: _new_guard(tempo, first, audio.duration_sec, guard_options=tail_settings),
+                    seed=rng.initial_seed(), device=device, hand_memory=committed_hands is not None)
+                if revision is not None:
+                    # Install only a complete, already checked alternative.
+                    # No speculative context, pending notes or hand records
+                    # from the displaced branch survive the transaction.
+                    for old in points[pivot:]:
+                        if hand_records is not None:
+                            hand_records.pop(old.beat, None)
+                        if committed_hands is not None:
+                            committed_hands.pop(old.beat, None)
+                    del points[pivot:]
+                    for fresh, (ids, readout) in zip(revision.points, revision.hands, strict=True):
+                        previous = points[-1] if points else None
+                        points.append(fresh)
+                        if hand_records is not None:
+                            record_hand(fresh, ids)
+                        if committed_hands is not None:
+                            committed_hands[fresh.beat] = (fresh, fresh.note_text, previous, readout)
+                    pending_phrase.clear()
+                    guard = revision.guard
+                    point = points[-1]
+                    history_edited = True
+                print('composer_v2_pace_review ' + json.dumps(pace_review.trials[-1], ensure_ascii=False), flush=True)
         progress.position(clock,point.beat,audio.duration_sec,events=len(points))
         if recovery.commit(point.beat):release_trials.clear();native_memo.clear()
         if history_edited or accepted_omissions:
@@ -1520,10 +1604,12 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         rhythm_structure=_reference_report(dataset.structure_policy,references,
                                            requested=requested_selection,selection=dataset.reference_selection))
     report['cpu_runtime']=getattr(args,'cpu_runtime',None)
+    if pace_review is not None:
+        report['pace_review'] = pace_review.report()
     if family == LEVARE_V2_FAMILY:
         from maichart.levare.group_data import report_groups
         report['configuration_groups'] = report_groups(points, clock, model, levare_plan,
-                                                       sampler_options['intent_options'])
+                                                       sampler_options['intent_options'], dataset=dataset, song=song)
         if levare_plan is not None and 'prep_raw' in levare_plan:
             from maichart.levare.preparation import report as preparation_report
             active = report['configuration_groups']['enabled'] and int(model.levare_group.preparation.updates) > 0
@@ -1647,9 +1733,12 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     if report['cpu_runtime'] is not None:report['cpu_runtime']['actual_threads']=torch.get_num_threads()
     report['acceleration']=getattr(getattr(model,'_decoder_runtime',None),'report',None)
     if gap_recovery is not None:
-        report['music_gap_recovery'] = dict(policy='review_end_v1' if gap_recovery.end_only else 'active_music_v1',
-            count=len(gap_recovery.corrections),
-            candidate_retries=gap_recovery.corrections)
+        recovered = gap_recovery.corrections
+        gap_policy = 'active_music_v1'
+        if gap_recovery.end_only:
+            gap_policy = ('review_time_v2' if any(c['proposed'] != 'EOS' for c in recovered)
+                          else 'review_end_v1')
+        report['music_gap_recovery'] = dict(policy=gap_policy, count=len(recovered), candidate_retries=recovered)
     report['candidate_probability_audit']=dict(requested=bool(getattr(args,'record_candidate_probabilities',False)),
         status='recorded' if getattr(args,'record_candidate_probabilities',False) and phrase_count else
             'no_trial_competition' if getattr(args,'record_candidate_probabilities',False) else 'disabled',
@@ -1721,6 +1810,6 @@ def _reference_report(policy,references,*,requested='auto',selection='model'):
 
 def _generation_settings(args,device):
     keys=('level','seed','temperature','top_p','action_temperature','action_top_p','onset_strength','reference_selection','reference_strength','recent_configuration_strength','intensity_curve','intensity_strength','intercept_tap_on_slide','tap_on_slide_threshold_ms','intercept_slide_head_tap','touch_reachability_policy','touch_cohold_radius','forward_feasibility','forward_tap_on_slide_ms','self_refine','candidates','phrase_search','phrase_rank_policy','phrase_beats','phrase_commit_beats','cpu_threads','device','cache_dir',
-        'window_retries','rollback_windows','exhaustion_policy','max_events','condition','radar_style_guidance','eos_suppression','recover_music_gaps','bpm','first','tempo_map','meter_map','tempo_detection','tempo_octave_policy','downbeat_alignment','record_candidate_probabilities','reuse_candidate_phrase','configuration_recovery','audio_device','inference_backend','intent_mode','intent_strength','intent_temperature','intent_top_p')
+        'window_retries','rollback_windows','exhaustion_policy','max_events','condition','radar_style_guidance','eos_suppression','recover_music_gaps','levare_pace_review','bpm','first','tempo_map','meter_map','tempo_detection','tempo_octave_policy','downbeat_alignment','record_candidate_probabilities','reuse_candidate_phrase','configuration_recovery','audio_device','inference_backend','intent_mode','intent_strength','intent_temperature','intent_top_p')
     return {**{key:getattr(args,key,None) for key in keys},'strict_inner':getattr(args,'strict_inner','off'),
             'effective_device':str(device)}

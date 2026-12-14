@@ -169,6 +169,9 @@ def teacher_forced(args):
     if getattr(args, 'family', None) not in (None, family):
         raise ValueError('评估时选择的模型族与检查点不同')
     config = ComposerV2Config.from_dict(payload['model_config'])
+    continuity_requested = getattr(args, 'continuity', False)
+    if continuity_requested and not getattr(config, 'levare_author_context', False):
+        raise ValueError('跟随与变化对照需要带成稿记忆的 Levare v2 检查点')
     if config.sequence_policy != 'continuous_events_v1':
         raise ValueError('This evaluator requires the continuous-events StreamDataset contract')
     codec = ComponentCodec.from_dict(payload['codec'])
@@ -218,6 +221,8 @@ def teacher_forced(args):
     probe_requested = getattr(args,'writing_probe',False)
     probe_enabled = probe_requested and hasattr(model,'local_writing')
     probe_errors, probe_metrics, probe_windows = Counter(), {}, 0
+    continuity_totals = None
+    check_changes = getattr(config, 'levare_author_context', False) and (continuity_requested or probe_enabled)
     totals = {key: Counter() for key in ('all', 'time', 'phase', 'time_digits_true_prefix')}
     buckets = {}; target_buckets={};confusion = Counter(); selection = []; per_song = {}; rollouts = []
     from .validation_sampling import balanced_window_indices,coverage_report,POLICY as COVERAGE_POLICY
@@ -225,6 +230,7 @@ def teacher_forced(args):
                else sample_window_indices(len(dataset.windows),args.max_batches,'prefix'))
     rollout_positions = set(sample_window_indices(len(indices), args.timing_rollouts, 'spread')) if args.timing_rollouts else set()
     # A batch is exactly one deterministic computational slice, never a song replicate.
+    reported_at = time.monotonic()
     try:
         with torch.inference_mode():
             for sample_position, index in enumerate(indices):
@@ -248,6 +254,14 @@ def teacher_forced(args):
                     probe_windows += 1
                 else:
                     logits = model(batch)['logits'].float()
+                if check_changes:
+                    from maichart.levare import continuity
+                    from maichart.levare.data import _quality_curve
+                    marks = continuity.markers(song, dataset._facts(song), codec, begin, end, _quality_curve)
+                    locations = continuity.locate(batch, marks[None], codec, 'cpu')
+                    if locations is not None:
+                        current = continuity.totals(batch, logits, locations)
+                        continuity_totals = current if continuity_totals is None else continuity_totals + current
                 labels = batch['labels']
                 if not torch.isfinite(logits).all():
                     raise ValueError('Non-finite evaluation logits; refusing an invalid metric report')
@@ -303,12 +317,27 @@ def teacher_forced(args):
                 selection.append(dict(window_index=index, song_id=song.song_id, source=str(song.source_path),
                     chart_sha256=song.chart_sha256, difficulty=song.difficulty, begin_event=begin, end_event=end,
                     context_bucket=bucket,target_bucket=target_bucket))
+                if continuity_requested:
+                    done = sample_position + 1
+                    now = time.monotonic()
+                    if done == len(indices) or done == 1 or now - reported_at >= 15.:
+                        print('composer_v2_continuity ' + json.dumps(dict(
+                            completed=done, total=len(indices), recordings=len(per_song))), flush=True)
+                        reported_at = now
     finally:
         dataset.close()
     from .writing_probe import summarize as writing_summary
+    probe = (writing_summary(probe_errors,probe_metrics,probe_windows) if probe_enabled else
+             dict(status='unsupported_checkpoint' if probe_requested else 'off'))
+    details = {}
+    if continuity_totals is not None:
+        changes = continuity.summary(continuity_totals)
+        if probe_enabled:
+            probe['continuity'] = changes
+        if continuity_requested:
+            details['continuity'] = changes
     return dict(schema='composer_v2_timing_evaluation_v1', mode='teacher_forced', device='cpu',
-        writing_probe=(writing_summary(probe_errors,probe_metrics,probe_windows) if probe_enabled else
-                       dict(status='unsupported_checkpoint' if probe_requested else 'off')),
+        writing_probe=probe, **details,
         checkpoint=checkpoint, model_config=config.to_dict(),
         manifest=dict(path=str(Path(args.manifest).resolve()), sha256=dataset.manifest_sha256),
         overlap=overlap_audit(args.manifest, args.training_manifest), condition_known='level_only',
@@ -456,6 +485,8 @@ def build_parser():
     teacher.add_argument('--cpu-threads', type=int, default=defaults['cpu_threads'])
     teacher.add_argument('--timing-rollouts', type=int, default=defaults['timing_rollouts'])
     teacher.add_argument('--writing-probe', action='store_true', help='Compare local musical plans and execution on the same held-out prefixes')
+    teacher.add_argument('--continuity', action='store_true',
+                         help='Check exact beats and transitions on Levare v2 without running alternate decodes')
     teacher.add_argument('--output', required=True)
     comparison = sub.add_parser('compare')
     comparison.add_argument('--reference', required=True)

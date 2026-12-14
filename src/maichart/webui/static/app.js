@@ -11,8 +11,13 @@ const V2_INHERITED_LEARNING_FIELDS = [...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_
   ...V2_PREFIX_FIELDS, 'music_context', 'onset_readout', 'intensity_curve', 'rhythm_structure', 'timing_recovery', 'slide_route_learning', 'lr_decay_end_step', 'intent_policy', 'training_window_events'];
 COMPOSER_V2_FIELDS.push(...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_DEVELOPMENT_FIELDS, 'lr_decay_end_step', 'intent_policy', ...V2_PREFIX_FIELDS);
 COMPOSER_V2_FIELDS.push('slide_route_learning', 'hand_label_workers', 'training_window_events', 'validation_every_saves');
-COMPOSER_V2_FIELDS.push('levare_preparation');
-V2_INHERITED_LEARNING_FIELDS.push('validation_every_saves','levare_preparation');
+const LEVARE_GROUP_FIELDS = ['levare_preparation','levare_reprise','levare_phrasing'];
+function repriseLabel(config) {
+  return ["键型", "星轨", config?.levare_motion_reprise && "走向",
+    (config?.levare_response || config?.levare_interval) && "节奏时长", config?.levare_alignment && "整组走向", config?.levare_partner && "双押配对"].filter(Boolean).join("、");
+}
+COMPOSER_V2_FIELDS.push(...LEVARE_GROUP_FIELDS);
+V2_INHERITED_LEARNING_FIELDS.push('validation_every_saves',...LEVARE_GROUP_FIELDS);
 const handPolicyNames = {contact_plan_v1:'动作预判（原版）',contact_memory_readout_v2:'预判＋手顺读出',contact_memory_v2:'预判＋手顺读出与反馈'};
 function v2FieldId(key,prefix="v2Train") { return prefix+key.split("_").map(v=>v[0].toUpperCase()+v.slice(1)).join(""); }
 function v2NumericValue(raw, label, {min=-Infinity, max=Infinity, integer=false,exclusiveMin=false}={}) {
@@ -37,12 +42,12 @@ function composerV2TrainingPayload(options={}) {
     checkpoint_dir:valueOrDefault("#checkpointDir","checkpoints/"+currentModelFamily()).trim()};
   const strings=new Set(["slide_route_learning","activation_checkpointing","music_context","lr_schedule","precision","cache_dir","audio_backend","mert_model","validation_manifest","prepare_device","device","validation_source","timing_recovery","onset_readout","rhythm_structure","intensity_curve","reviewed_reference_policy","auto_quality_policy","difficulty_source","open_mdp_dir","chartgate_dir","batch_layout","local_audio_block_beats","attention_projection_packing","decoder_flash_attention"]);
   strings.add("musical_context");
-  strings.add("levare_preparation");
+  for(const key of LEVARE_GROUP_FIELDS)strings.add(key);
   for(const key of ["musical_relation_policy", "future_configuration_policy", "spatial_policy", "finetune_scope", "intent_policy"])strings.add(key);
   strings.add("hand_plan_policy");
   for(const key of V2_PREFIX_FIELDS)strings.add(key);
   for(const key of COMPOSER_V2_FIELDS) {
-    if(key==='levare_preparation' && payload.model_family!=='levare_v2')continue;
+    if(LEVARE_GROUP_FIELDS.includes(key) && payload.model_family!=='levare_v2')continue;
     if(key==='song_layers' && payload.mode!=='fresh')continue;
     const raw=valueOrDefault("#"+v2FieldId(key),"").trim();
     if (['musical_context','musical_context_probability','timing_recovery'].includes(key)
@@ -176,6 +181,9 @@ function composerV2GenerationPayload(options={}) {
   if(guidance?.checked && !guidance.disabled)payload.radar_style_guidance=true;
   const eosSuppression=element('#v2GenerateEosSuppression');
   if(eosSuppression?.checked && !eosSuppression.disabled)payload.eos_suppression=true;
+  const paceReview = element('#v2GenerateLevarePaceReview');
+  if (payload.model_family === 'levare_v2' && paceReview?.checked && !paceReview.disabled
+      && element('#v2GenerateIntentMode')?.value !== 'off') payload.levare_pace_review=true;
   const recoverGaps=element('#v2GenerateRecoverMusicGaps');
   if(recoverGaps?.checked && !recoverGaps.disabled)payload.recover_music_gaps=true;
   for (const [key,selector,label,bounds] of [
@@ -392,13 +400,16 @@ function composerV2CompletionMessage(task) {
   const references=report.rhythm_structure;
   const referenceNote=references && Number.isFinite(Number(references.context_refreshes))
     ?`，对齐参考 ${references.refreshes_with_reference}/${references.context_refreshes} 次${references.mean_reference_score!=null?`（平均可信度 ${Number(references.mean_reference_score).toFixed(2)}）`:''}`:'';
-  const gapNote=report.music_gap_recovery?.policy === 'review_end_v1'
-    ? (report.music_gap_recovery.count ? `，提前收尾重采 ${report.music_gap_recovery.count} 次` : '')
-    : report.music_gap_recovery ? `，长空白重采 ${report.music_gap_recovery.count} 次` : '';
+  const gap = report.music_gap_recovery;
+  const gapReason = gap?.policy === 'review_end_v1' ? '提前收尾重采'
+    : gap?.policy === 'review_time_v2' ? '跳拍与收尾复核后重采' : '长空白重采';
+  const gapNote = gap?.count ? `，${gapReason} ${gap.count} 次` : '';
+  const pace = report.pace_review;
+  const paceNote = pace?.attempts ? `，持续过密复核 ${pace.attempts} 次，采用 ${pace.accepted} 次` : '';
   const strict = report.strict_inner;
   const strictNote = strict?.status === "failed" ? "，严格内无检查未完成"
     : strict?.mode && strict.mode !== "off" ? `，严格内无确认 ${strict.confirmed} 处，待核对 ${strict.uncertain} 处` : "";
-  const base=(count>0?`${label} 生成完成（放行 ${count} 个冲突事件）`:`${label} 生成完成`)+referenceNote+gapNote+strictNote;
+  const base=(count>0?`${label} 生成完成（放行 ${count} 个冲突事件）`:`${label} 生成完成`)+referenceNote+gapNote+paceNote+strictNote;
   if(timing?.automatic_tempo_map_applied) {
     const map=timing.effective_tempo_map||[];
     const source=timing.tempo_source==='audio_local_ratio'?'，局部检测':'';
@@ -421,6 +432,8 @@ function requireV2SplitSamplingSupport(status,payload) {
     throw new Error('加用新构思或调整编排温度、Top-p 需要新版 WebUI 后台。');
   if(payload.eos_suppression && !status.training_capabilities?.composer_v2_eos_suppression)
     throw new Error('请重启更新后的 WebUI，再启用提前结束抑制。');
+  if(payload.levare_pace_review && !status.training_capabilities?.levare_pace_review)
+    throw new Error('请重启更新后的 WebUI，再启用复核持续过密。');
   if(payload.recover_music_gaps && !status.training_capabilities?.composer_v2_music_gap_recovery)
     throw new Error('请重启更新后的 WebUI，再启用曲中长空白修复。');
   if(payload.radar_style_guidance && !status.training_capabilities?.composer_v2_radar_style_guidance)
@@ -605,7 +618,12 @@ function applyComposerV2Inspection(data) {
   saved.intent_policy = data.model_config?.intent_policy ?? 'off';
   saved.finetune_scope = data.training_contract?.finetune_scope ?? 'all';
   saved.slide_route_learning = data.training_contract?.slide_route_learning ?? 'off';
-  saved.levare_preparation = data.model_config?.levare_preparation ? 'on' : 'off';
+  for (const key of LEVARE_GROUP_FIELDS) saved[key] = data.model_config?.[key] ? 'on' : 'off';
+  if (data.model_config?.levare_interval) saved.levare_phrasing = "interval";
+  if (data.model_config?.levare_motion_reprise) saved.levare_reprise = "motion";
+  if (data.model_config?.levare_response && !data.model_config?.levare_interval)
+    saved.levare_reprise = data.model_config?.levare_motion_reprise ? "full" : "rhythm";
+  if (data.model_config?.levare_partner) saved.levare_reprise = "paired";
   saved.timing_recovery = data.training_contract?.timing_recovery ?? 'off';
   saved.lr_decay_end_step = data.training_contract?.lr_decay_end_step ?? 0;
   saved.validation_every_saves = data.training_contract?.validation_every_saves ?? 1;
@@ -1293,6 +1311,83 @@ function composerV2TrainingView(task) {
   if (modelFamily === "levare_v2" && (groupMetrics || groupValidation)) {
     const choices = groupValidation?.validation_group_choices;
     const starts = groupValidation?.validation_group_starts?.all;
+    const continuation = groupValidation?.validation_continuity;
+    if (continuation) {
+      const matched = key => {
+        const item = continuation[key];
+        return item?.count > 0
+          ? `${(100*item.hits/item.count).toFixed(1)}%（${item.hits}/${item.count}）` : "本次没有可核对位置";
+      };
+      cards.push(["跟随与变化（验证集）", [
+        ["完整拍位", matched("clock")],
+        ["继续等间隔", matched("clock_kept")],
+        ["等间隔后变节奏", matched("clock_changed")],
+        ["已知拍位，猜起手类型", matched("kind")],
+        ["沿用前面规律的类型", matched("kind_kept")],
+        ["打破前面规律的类型", matched("kind_changed")],
+        ["拍位与起手类型都对", matched("clock_and_kind")],
+        ["核对方式", "给定人写前文，比较模型首选与原谱。括号内为相符组数和核对总数。"],
+      ]]);
+    }
+    if (config.levare_phrasing || groupMetrics?.levare_phrasing_loss != null || groupValidation?.validation_phrasing) {
+      const stats = groupValidation?.validation_phrasing;
+      const gain = key => Number.isFinite(stats?.[key]?.improvement)
+        ? (100*stats[key].improvement).toFixed(1)+"%" : "暂无对照";
+      cards.push(["采音与动作衔接", [
+        ["有效更新步数（累计）", show(n(metrics, "levare_phrasing_updates"), 0)],
+        ...(metrics?.levare_phrasing_lr != null ? [["新增采音模块学习率", show(n(metrics, "levare_phrasing_lr"), 8)]] : []),
+        ["采音与动作预测损失", show(n(groupMetrics, "levare_phrasing_loss"))],
+        ["下列百分比", "相对仅看拍位、速度和难度，误差减少多少"],
+        ["落音 / 同押", gain("attack")+" / "+gain("chord")],
+        ["星头 / 起滑 / 到尾", [gain("slide"), gain("trace"), gain("tail")].join(" / ")],
+        ["长按 / 松手", gain("hold")+" / "+gain("release")],
+        ["按住中 / 待起滑 / 滑行中", [gain("holding"), gain("waiting"), gain("tracing")].join(" / ")],
+        ["Touch / BREAK", gain("touch")+" / "+gain("break")],
+      ]]);
+    }
+    if (config.levare_interval || groupMetrics?.levare_interval_loss != null || groupValidation?.validation_interval) {
+      const interval = groupValidation?.validation_interval;
+      const hit = rate => Number.isFinite(rate) ? (100*rate).toFixed(1)+"%" : "等待验证";
+      cards.push(["下一次落音间隔", [
+        ["间隔预测损失", show(n(groupMetrics, "levare_interval_loss"))],
+        ...(metrics?.levare_interval_lr != null ? [["新增间隔模块学习率", show(n(metrics, "levare_interval_lr"), 8)]] : []),
+        ["只看前文与节拍的命中率", hit(interval?.history_hit)],
+        ["加上音乐后的命中率", hit(interval?.music_hit)],
+        ["验证范围", "16 个常见间隔和其他间隔，按训练标注加权"],
+      ]]);
+    }
+    if (config.levare_reprise || metrics?.levare_reprise_lr != null || groupValidation?.validation_reprise_count != null) {
+      const gain = groupValidation?.validation_reprise_gain;
+      const timing = groupValidation?.validation_time_reprise;
+      const support = (k, n) => n ? show(k, 0) + " / " + show(n, 0) : "本次没有可核对位置";
+      cards.push(["乐句呼应对照（验证集）", [
+        ...(metrics?.levare_reprise_lr != null ? [["新增呼应模块学习率", show(n(metrics, "levare_reprise_lr"), 8)]] : []),
+        ...(groupValidation?.validation_reprise_count != null ? [
+          ["已知拍位的首个音符", show(groupValidation.validation_reprise_count, 0)],
+          ["改对 / 改错（类型）", show(groupValidation.validation_reprise_helped, 0) + " / " + show(groupValidation.validation_reprise_hurt, 0)],
+          ["类型预测损失下降量", Number.isFinite(gain) ? show(gain, 5) : "暂无对照"],
+          ...(groupValidation.validation_motion_reprise_count != null ? [
+            ["已知键型的 Tap 键位", show(groupValidation.validation_motion_reprise_count, 0)],
+            ["改对 / 改错（键位）", show(groupValidation.validation_motion_reprise_helped, 0) + " / " + show(groupValidation.validation_motion_reprise_hurt, 0)],
+            ["键位预测损失下降量", Number.isFinite(groupValidation.validation_motion_reprise_gain)
+              ? show(groupValidation.validation_motion_reprise_gain, 5) : "暂无对照"],
+          ] : []),
+          ...(groupValidation.validation_alignment_count != null ? [
+            ["有整组走向参考的起手", show(groupValidation.validation_alignment_count, 0)],
+            ["起手改对 / 改错（估算）", show(groupValidation.validation_alignment_helped, 0) + " / " + show(groupValidation.validation_alignment_hurt, 0)],
+          ] : []),
+          ...(groupValidation.validation_partner_count != null ? [
+            ["有配对参考的第二颗 Tap", show(groupValidation.validation_partner_count, 0)],
+            ["配对参考改对 / 改错（估算）", show(groupValidation.validation_partner_helped, 0) + " / " + show(groupValidation.validation_partner_hurt, 0)],
+          ] : []),
+          ...(timing ? [
+            ["有历史参考 / 全部分拍", support(timing.phase_support, timing.phases)],
+            ["长按或星轨时长获参考 / 共验证", support(timing.duration_support, timing.durations)],
+            ["参考范围", "只统计可供参考的位置。实际改了多少拍位要看同前文对照。"],
+          ] : []),
+        ] : [["状态", "已启用，等待验证结果"]]),
+      ]]);
+    }
     if (config.levare_preparation || groupMetrics?.levare_pressure_loss != null || groupValidation?.validation_pressure_mae != null) {
       const direction = groupValidation?.validation_pressure_direction;
       const percent = value => Number.isFinite(value) ? (100*value).toFixed(1)+"%" : "暂无对照";
@@ -1317,6 +1412,7 @@ function composerV2TrainingView(task) {
     cards.push(["配置组学习（本次训练均值）", [
       ["含有效配置组的更新步数（累计）", show(n(metrics, "levare_group_updates"), 0)],
       ["配置组当前学习率", show(n(metrics, "levare_group_lr"), 8)],
+      ...(config.levare_reprise ? [["乐句呼应", repriseLabel(config)]] : []),
       ...(metrics?.levare_author_lr != null
         ? [["新增成稿记忆与动作连接学习率", show(n(metrics, "levare_author_lr"), 8)]] : []),
       ["有效监督权重", show(n(groupMetrics, "levare_group_mass"), 1)],
@@ -1483,7 +1579,10 @@ function composerV2TrainingView(task) {
   return {status,progress:amount,knownTarget:target>0,indeterminate:preparing,cards,history,validationHistory,
     slideSteps:[...slideSteps].sort((a,b)=>a[0]-b[0]).slice(-40),spatialChecks:spatialChecks.slice(-8),
     note:'累计训练 loss 可能掩盖近期退步，请同时查看固定片段验证与非相位时序 loss。验证批数上限为 0 时，每次都检查全部可评估片段。'
-      + (modelFamily === 'levare_v2' ? ' 动作辨认检查已写出的配置，遮住关系标签后，首选匹配任意一项实际关系即计一次。同一处可有多种关系，分项分母不能相加。候选位的含义随前文变化，次数不代表写法种类。' : '')
+      + (modelFamily === 'levare_v2' ? ' 动作辨认检查已写出的配置，遮住关系标签后，首选匹配任意一项实际关系即计一次。它不衡量配置是否贴歌。同一处可有多种关系，分项分母不能相加。候选位的含义随前文变化，次数不代表写法种类。' : '')
+      + (groupValidation?.validation_continuity ? ' 完整拍位要求整拍数字和拍内分数全对，跳过每首的第一组。等间隔指此前三个间隔的拍数相同。起手类型只看一组的第一个音符，规律取自前面至少四组。其他合理写法也可能与原谱不同。' : '')
+      + (groupValidation?.validation_reprise_count != null ? ' 乐句呼应对照固定前文和拍位，在同一次验证中比较有无呼应加分时的首个音符类型。开启相对走向时还比较 Tap 键位。下降量为正表示更接近验证谱，成谱仍需单独对比。' : '')
+      + (groupValidation?.validation_phrasing ? ' 采音与动作衔接将音乐预测与只看 BPM、拍位和难度的预测对照。正数表示音乐帮助降低预测损失，负数表示退步。' : '')
       + (groupValidation?.validation_group_starts ? ' 起手预判比较同一片段中实际开始某个动作的位置和其他位置，打平计一半。50% 接近随机排序。上行综合音乐、构思和前文，下行只参考已写动作、节奏和段落位置。定拍后两者都知道这次落音时间。' : '')
       + (recent?.batches ? ' 最近批次的前向、反向和优化器耗时均包含对应 CUDA 流上的等待。' : '')};
 }
@@ -2116,7 +2215,7 @@ let restoredSettingNotice = "";
 // and every training control are deliberately absent: resetting the generation
 // panel must never endanger a training configuration the user settled on.
 const GENERATION_PARAM_FIELDS = [
-  "v2GenerateLevareReview", "v2GenerateConfigurationRecovery", "v2RadarStyleGuidance", "v2GenerateEosSuppression", "v2GenerateRecoverMusicGaps", "v2GenerateIntentMode",
+  "v2GenerateLevareReview", "v2GenerateConfigurationRecovery", "v2RadarStyleGuidance", "v2GenerateEosSuppression", "v2GenerateRecoverMusicGaps", "v2GenerateLevarePaceReview", "v2GenerateIntentMode",
   "v2GenerateIntentTemperature", "v2GenerateIntentTopP", "v2GenerateStrictInner",
   "v2EvalManifest", "v2EvalLimitCharts", "v2EvalMaxBatches", "v2EvalTimingRollouts", "v2EvalCpuThreads", "v2EvalWindowSampling", "v2EvalCheckTrainingOverlap", "v2EvalWritingProbe", "v2EvalBatchManifest", "v2AuditInput",
   "v2GenerateReuseCandidatePhrase",
@@ -2425,6 +2524,7 @@ function migrateEventSetLearningDefaults(values) {
 const recommendedLearning = {
   v2TrainMusicContext: "auto", v2TrainRhythmStructure: "auto", v2TrainOnsetReadout: "auto",
   v2TrainIntensityCurve: "auto", v2TrainSlideRouteLearning: "auto", v2TrainLevarePreparation: "auto",
+  v2TrainLevareReprise: "auto", v2TrainLevarePhrasing: "auto",
   v2TrainFutureConfigurationPolicy: "auto", v2TrainFutureConfigurationWeight: "0.05",
   v2TrainMusicalContext: "auto", v2TrainMusicalContextProbability: "0.25",
   v2TrainMusicalRelationPolicy: "auto", v2TrainMusicalRelationFraction: "0.3",
@@ -3275,6 +3375,18 @@ function updateFamilyFields() {
   const levare = ["levare_v1", "levare_v2"].includes(currentGenerationFamily());
   const review = element("#v2GenerateLevareReview");
   if (review) review.disabled = !levare;
+  const paceReview = element("#v2GenerateLevarePaceReview");
+  if (paceReview) {
+    const supported = !checked || !!generationInspection.data?.generation_capabilities?.levare_pace_review;
+    const off = element('#v2GenerateIntentMode')?.value === "off";
+    paceReview.disabled = currentGenerationFamily() !== "levare_v2" || !supported || off;
+    const help = element('#levarePaceHelp');
+    if (help) {
+      if (!help.dataset.description) help.dataset.description = help.textContent;
+      help.textContent = !supported ? "此检查点缺少已训练的局部压力或强化曲线。"
+        : off ? "关闭构思时暂停复核。将「编排构思」切回自动后，可恢复此设置。" : help.dataset.description;
+    }
+  }
   const refinedPresetHelp = element('[data-v2-gen-preset="refined"] span');
   if (refinedPresetHelp) refinedPresetHelp.textContent = levare
     ? "按音乐比较 4 种写法、检查星头抢拍，写完后复核完整草稿"
@@ -3308,6 +3420,14 @@ function updateFamilyFields() {
     element('#v2GenerateIntentHelp').textContent=groupFamily
       ? checked && !generationInspection.data?.generation_capabilities?.configuration_groups
         ? '当前权重尚未记录有效的配置组学习，自动模式按检查点可用能力运行。'
+        : checked && generationInspection.data?.generation_capabilities?.levare_interval
+        ? '自动模式会比较前文节奏与后续音乐，预判下一组隔多久出现。具体分拍仍由写谱器选择。关闭构思会同时关闭其他配置组引导。'
+        : checked && generationInspection.data?.generation_capabilities?.levare_phrasing
+        ? '自动模式会参考音乐中适合落音、起滑、到尾和松手的位置。关闭构思会同时关闭采音与动作衔接及其他配置组引导。'
+        : checked && generationInspection.data?.generation_capabilities?.levare_time_reprise
+        ? '相似乐句回来时，会参考上次写下的间隔、分拍、长按和星轨时长。关闭构思也会同时关闭这些参考。'
+        : checked && generationInspection.data?.generation_capabilities?.levare_reprise
+        ? '自动模式会参考相似乐句中已经写下的动作。关闭构思会同时关闭乐句呼应和其他配置组引导。'
         : checked && generationInspection.data?.generation_capabilities?.levare_preparation
         ? '自动模式会预判后续疏密和配置变化，提前选择衔接写法。关闭构思可同时关闭配置组和铺垫引导。'
         : '自动模式根据音乐和已写动作选择配置组，关闭构思可用于对照。'
@@ -3352,6 +3472,8 @@ function updateFamilyFields() {
     :(checked && !capabilities?.continuous_time)
       ?'这个旧模型不支持按相似音乐寻找前文。'
       :'让模型参考前面相似音乐段的写法，帮助前后呼应。通常保持推荐项；实验项会改变旧模型寻找参考的方式，效果可能变好也可能变差。';
+  if (referenceHelp && v2Generation && (capabilities?.levare_reprise || capabilities?.levare_time_reprise))
+    referenceHelp.textContent+=' 「配置呼应强度」只调节乐段参考。设为 0 时，配置组仍可使用本模型学过的乐句呼应。';
   updateV2ConditionControls();
   document.querySelectorAll("#generationTargetGroup .condition-presets > :not(.level-recipe-row)").forEach(target=>{target.hidden=v2Generation;});
   document.querySelectorAll('#generationTargetGroup .condition-advanced').forEach(target=>{target.hidden=v2Generation && !target.querySelector('#v2ConditionStatus');});
@@ -4768,14 +4890,38 @@ function updateTrainingControls() {
   }
   const upgraded = groupFamily && (currentTrainingMode() === "fresh"
     || (currentTrainingMode() === "finetune" && ["auto", "all"].includes(valueOrDefault("#v2TrainFinetuneScope", "auto"))));
-  const prep = element("#v2TrainLevarePreparation");
-  if (prep) {
-    const fromParent = currentTrainingMode() !== "fresh" && inspection?.model_config?.levare_preparation;
-    element("#levarePreparationField").hidden = !groupFamily;
-    prep.disabled = !groupFamily || v2Resume || !upgraded || Boolean(fromParent);
-    if (groupFamily && prep.disabled && !v2Resume) prep.value = "auto";
-    prep.querySelector('[value="auto"]').textContent = currentTrainingMode() === "fresh"
-      ? "自动（开启）" : fromParent ? "自动（已随检查点开启）" : "自动（沿用检查点）";
+  for (const [name, key, fresh] of [["Preparation", "levare_preparation", "开启"], ["Reprise", "levare_reprise", "关闭"],
+                                    ["Phrasing", "levare_phrasing", "关闭"]]) {
+    const control = element("#v2TrainLevare" + name);
+    if (!control) continue;
+    const fromParent = currentTrainingMode() !== "fresh" && inspection?.model_config?.[key];
+    const prior = inspection?.model_config;
+    const hasMotion = name === "Reprise" && fromParent && prior?.levare_motion_reprise;
+    const hasTime = name === "Reprise" && fromParent && (prior?.levare_response || prior?.levare_interval);
+    const canExtendReprise = name === "Reprise" && fromParent && !prior?.levare_alignment;
+    if (name === "Reprise") {
+      for (const option of control.options) {
+        if (["auto", "off"].includes(option.value)) continue;
+        option.disabled = Boolean((fromParent && prior?.levare_partner && option.value !== "paired")
+          || (hasMotion && !["motion","full","paired"].includes(option.value))
+          || (hasTime && !prior?.levare_interval && !["rhythm","full","paired"].includes(option.value)));
+      }
+      if (control.selectedOptions[0]?.disabled) control.value = "auto";
+    }
+    const canAddInterval = name === "Phrasing" && fromParent && !inspection?.model_config?.levare_interval;
+    if (name === "Reprise" || name === "Phrasing") {
+      const off = control.querySelector('[value="off"]');
+      if (off) off.disabled = Boolean(fromParent);
+      if (fromParent && control.value === "off") control.value = "auto";
+    }
+    element("#levare" + name + "Field").hidden = !groupFamily;
+    control.disabled = !groupFamily || v2Resume || !upgraded || (Boolean(fromParent) && !canExtendReprise && !canAddInterval);
+    if (groupFamily && control.disabled && !v2Resume) control.value = "auto";
+    control.querySelector('[value="auto"]').textContent = currentTrainingMode() === "fresh"
+      ? `自动（${fresh}）` : name === "Reprise" && fromParent ? `自动（已有${repriseLabel(prior)}）`
+      : canAddInterval ? "自动（已有采音与动作衔接）"
+      : name === "Phrasing" && fromParent ? "自动（含落音间隔预判）"
+      : fromParent ? "自动（已随检查点开启）" : "自动（沿用检查点）";
   }
   for (const [id, levareLabel, groupLabel] of [
     ["v2TrainFutureConfigurationPolicy", "自动（新训练用乐句衔接与留白，已有模型沿用检查点）", "自动（乐句衔接与留白）"],
@@ -5339,8 +5485,9 @@ function composerGenerationSummary(task) {
     const intent=report.phrase_intent;
     const activeOperations = intent?.active_operations;
     const acceptedTransactions = report.levare_review?.accepted_transactions;
-    const ending = report.music_gap_recovery?.policy === "review_end_v1" && report.music_gap_recovery.count
-      ? `后续音乐与强度曲线仍活跃，重新选择收尾 ${report.music_gap_recovery.count} 次。` : "";
+    const recovery = report.music_gap_recovery;
+    const ending = recovery?.count && ["review_end_v1", "review_time_v2"].includes(recovery.policy)
+      ? `后续音乐与强度曲线仍活跃，重新选择${recovery.policy === "review_end_v1" ? "收尾" : "拍位或收尾"} ${recovery.count} 次。` : "";
     const reportedHard = report.levare_review?.remaining_reported_hard;
     const reports = reportedHard > 0
       ? `草稿复核另记录 ${reportedHard} 处按当前设置仅提示的硬冲突，位置见报告。` : "";
@@ -5350,13 +5497,21 @@ function composerGenerationSummary(task) {
     const groups = report.configuration_groups;
     const prepSummary = report.levare_preparation?.enabled
       ? "已按后续疏密变化引导铺垫。预测和成稿曲线见生成报告。" : "";
+    const readers = groups?.reprise;
+    const activeReaders = [readers?.enabled && "键型和星轨", readers?.time_enabled && "节奏时长",
+      readers?.motion_enabled && "相对走向", readers?.alignment_enabled && "整组走向", readers?.partner_enabled && "双押配对"].filter(Boolean);
+    const reprise = activeReaders.length ? `乐句呼应已启用，可参考${activeReaders.join("、")}。` : "";
+    const phrasing = groups?.phrasing?.interval_enabled ? "已启用采音、动作衔接与落音间隔预判。"
+      : groups?.phrasing?.enabled ? "已启用采音与动作衔接。" : "";
     const reselected = Number.isInteger(groups?.changed_after_timing)
       ? `成稿回放时，确定拍位后有 ${groups.changed_after_timing} 组更换了候选写法。` : "";
     const groupSummary = groups?.enabled
       ? Number.isInteger(groups.observable)
-        ? `成稿回看中，${groups.observable} 组有可核对的动作特征，${groups.recognized} 组首选判断相符。${groups.overlapping} 组出现星轨交叠。${reselected}${prepSummary}`
+        ? `成稿回看中，${groups.observable} 组有可核对的动作特征，${groups.recognized} 组首选判断相符。这里仅检查动作辨认，未评价贴歌程度。${groups.overlapping} 组出现星轨交叠。${reselected}${prepSummary}${phrasing}${reprise}`
         : '配置组引导已启用。'
       : groups?.enabled === false ? '配置组引导关闭。' : '';
+    const pace = report.pace_review;
+    const paceSummary = pace ? `持续过密复核 ${pace.attempts ?? pace.trials?.length ?? 0} 次，采用 ${pace.accepted ?? 0} 次。` : "";
     const strict = report.strict_inner;
     const strictSummary = strict?.status === 'failed'
       ? `严格内无检查失败，${strict.error || "请查阅生成日志"}。`
@@ -5371,7 +5526,7 @@ function composerGenerationSummary(task) {
       : ({selected:intent?.max_logit_shift>0?'构思已引导局部试写；':'已选编排构思；',
       abstained:'构思未通过适用性判断；'})[intent?.status]
       ?? (intent?.requested==='off'?'已关闭编排构思；':''));
-    return `${label}；实际 seed ${report.seed??settings.seed??"未记录"}；${settingsSummary}${rankSummary}${intentSummary}${groupSummary}${strictSummary}${reviewSummary}候选数 ${report.candidates??settings.candidates??"未记录"}；${scope}冲突恢复预算 ${report.recovery_budget??report.rollback_windows??settings.rollback_windows??2} 次；全曲实际撤回 ${report.rollbacks_count??report.rollbacks?.length??0} 次，Hold时值修复 ${report.duration_repairs_count??report.duration_repairs?.length??0} 次；放行冲突事件 ${report.accepted_with_conflicts_count??0} 个；详见 .composer_v2.json 和冲突报告，仍需试听与游玩检查。`;
+    return `${label}；实际 seed ${report.seed??settings.seed??"未记录"}；${settingsSummary}${rankSummary}${intentSummary}${groupSummary}${strictSummary}${reviewSummary}${paceSummary}候选数 ${report.candidates??settings.candidates??"未记录"}；${scope}冲突恢复预算 ${report.recovery_budget??report.rollback_windows??settings.rollback_windows??2} 次；全曲实际撤回 ${report.rollbacks_count??report.rollbacks?.length??0} 次，Hold时值修复 ${report.duration_repairs_count??report.duration_repairs?.length??0} 次；放行冲突事件 ${report.accepted_with_conflicts_count??0} 个；详见 .composer_v2.json 和冲突报告，仍需试听与游玩检查。`;
   }
   if (task.kind !== "composer_generate") return null;
   const result=task.result||{},report=result.composer_report||{},settings=result.effective_settings||{};
@@ -7345,7 +7500,14 @@ async function inspectGenerationCheckpoint() {
     if (box) box.textContent = data.valid
       ? [label, data.generation_capabilities?.continuous_time ? "连续事件" : "旧版窗口",
          data.generation_capabilities?.configuration_groups ? "配置组学习可用" : "",
-         data.generation_capabilities?.levare_preparation ? "局部压力与铺垫可用" : ""].filter(Boolean).join(" · ")
+         data.generation_capabilities?.levare_preparation ? "局部压力与铺垫可用" : "",
+         data.generation_capabilities?.levare_time_reprise ? "节奏与时长呼应可用" : "",
+         data.generation_capabilities?.levare_alignment ? "整组走向参考可用" : "",
+         data.generation_capabilities?.levare_partner ? "双押配对参考可用" : "",
+         data.generation_capabilities?.levare_motion_reprise ? "乐句呼应与相对走向可用"
+           : data.generation_capabilities?.levare_reprise ? "乐句呼应可用" : "",
+         data.generation_capabilities?.levare_interval ? "采音、动作衔接与落音间隔预判可用"
+           : data.generation_capabilities?.levare_phrasing ? "采音与动作衔接可用" : ""].filter(Boolean).join(" · ")
       : "请检查模型族与所选权重是否匹配。";
     window.MaichartWorkflow?.refresh();
     return data;
@@ -7595,6 +7757,24 @@ async function submitTrain(options = {}) {
     if (payload.model_family === "levare_v2" && !backend.training_capabilities?.levare_v2_preparation
         && (payload.levare_preparation === "on" || (payload.mode === "fresh" && payload.levare_preparation !== "off")))
       throw new Error("请重启 WebUI 后台以载入局部压力与铺垫学习。");
+      if (payload.model_family === "levare_v2" && payload.levare_reprise === "paired"
+          && (!backend.training_capabilities?.levare_v2_partner || !backend.training_capabilities?.levare_v2_alignment))
+        throw new Error("请重启 WebUI 后台以载入整组走向与双押配对学习。");
+      if (payload.model_family === "levare_v2" && ["rhythm","full","paired"].includes(payload.levare_reprise)
+          && !backend.training_capabilities?.levare_v2_time_reprise)
+        throw new Error("请重启 WebUI 后台以载入节奏与时长呼应。");
+      if (payload.model_family === "levare_v2" && ["motion","full","paired"].includes(payload.levare_reprise)
+          && !backend.training_capabilities?.levare_v2_motion_reprise)
+        throw new Error("请重启 WebUI 后台以载入乐句呼应与相对走向。");
+      if (payload.model_family === "levare_v2" && payload.levare_reprise === "on"
+          && !backend.training_capabilities?.levare_v2_reprise)
+        throw new Error("请重启 WebUI 后台以载入乐句呼应学习。");
+      if (payload.model_family === "levare_v2" && payload.levare_phrasing === "interval"
+          && !backend.training_capabilities?.levare_v2_interval)
+        throw new Error("请重启 WebUI 后台以载入落音间隔预判。");
+      if (payload.model_family === "levare_v2" && payload.levare_phrasing === "on"
+          && !backend.training_capabilities?.levare_v2_phrasing)
+        throw new Error("请重启 WebUI 后台以载入采音与动作衔接。");
     if (payload.validation_every_saves != null && payload.validation_every_saves !== 1
         && !backend.training_capabilities?.composer_v2_validation_every_saves)
       throw new Error("请重启 WebUI 后台以使用自定义轮中验证频率。");
@@ -8238,6 +8418,7 @@ function applyV2GenPreset(presetName) {
   const {v2GeneratePhraseRankPolicy: rank, ...controls} = chosen.values;
   const levare = ["levare_v1", "levare_v2"].includes(currentGenerationFamily());
   if (levare) controls.v2GenerateLevareReview = true;
+  if (currentGenerationFamily() === 'levare_v2') controls.v2GenerateLevarePaceReview = false;
   applyControlMap(controls);
   updateV2BatchControls();
   if (rank) applyControlMap({v2GeneratePhraseRankPolicy: rank});
@@ -9941,8 +10122,9 @@ on('#v2GenerateLevareReview', 'change', () => {
   window.MaichartWorkflow?.refresh();
   saveSettings();
 });
+on('#v2GenerateIntentMode','change',()=>{updateFamilyFields();saveSettings();});
 on('#v2GeneratePhraseSearch','change',()=>{updateV2BatchControls();saveSettings();});
-for(const selector of ['#v2GenerateSelfRefine','#v2GenerateConfigurationRecovery'])
+for(const selector of ['#v2GenerateSelfRefine','#v2GenerateConfigurationRecovery','#v2GenerateLevarePaceReview'])
   on(selector,'change',()=>{updateV2BatchControls();saveSettings();});
 on('#v2GenerateCandidates','input',()=>{updateV2BatchControls();saveSettings();});
 on("#v2AutoQualityAuditButton", "click", () => { void startV2AutoQualityAudit(); });

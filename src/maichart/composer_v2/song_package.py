@@ -1,15 +1,40 @@
 """Export a validated Composer v2 chart and its matching playable audio."""
 import filecmp
 import os
+import re
 import shutil
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from maichart.event_timing import EventPoint
 from maichart.generation.event_compile import write_playable_chart
 
 TRACK_SUFFIXES = {'.mp3', '.wav', '.ogg'}
+_SLIDE_HEAD = re.compile(r'(^|[/`])([1-8])([bxm@?!]+)(?=[-^v<>VpqszwW])')
+
+
+def playable_head_flags(text):
+    """Older grammars can repeat a boolean head flag (e.g. 2bxbv1b).
+
+    The preview rejects that spelling. Touch only the head, leaving the
+    independent track break, branches, duration and all other atoms intact.
+    """
+    if 'b' not in text and 'x' not in text:
+        return text
+
+    def unique(match):
+        prefix, lane, flags = match.groups()
+        return prefix + lane + ''.join(ch for i, ch in enumerate(flags)
+                                       if ch not in 'bx' or ch not in flags[:i])
+    return _SLIDE_HEAD.sub(unique, text)
+
+
+def _playable_points(points):
+    for point in points:
+        note = playable_head_flags(point.note_text)
+        yield point if note == point.note_text else EventPoint(point.beat, note)
 
 
 def package_paths(audio, output, *, check=False):
@@ -43,6 +68,7 @@ def temporary_path(folder, suffix):
 
 
 def write_generated_chart(output, points, *, package_audio=None, **metadata):
+    points = _playable_points(points)
     if package_audio is None:
         return write_playable_chart(output, points, **metadata)
 

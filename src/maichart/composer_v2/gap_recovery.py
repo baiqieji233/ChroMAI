@@ -21,15 +21,17 @@ class MusicGapRecovery:
         flux_floor = max(.015, float(np.quantile(flux, .75)) * .45)
         edges = np.arange(0., self.duration + .5, .5)
         indices = np.searchsorted(times, edges)
-        runs = []
-        for i, (a, b) in enumerate(zip(indices, indices[1:])):
-            if b <= a or np.mean(energy[a:b] >= energy_floor) < .65 or np.mean(flux[a:b] >= flux_floor) < .25:
-                continue
-            if runs and runs[-1][1] == edges[i]:
-                runs[-1][1] = edges[i+1]
-            else:
-                runs.append([edges[i], edges[i+1]])
-        self.runs = [run for run in runs if run[1] - run[0] >= 2.25]
+        def active_runs(min_energy, min_flux):
+            # Prefix sums keep the second (quiet foreground) pass cheap.
+            enough_energy = np.diff(np.r_[0, np.cumsum(energy >= min_energy)][indices])
+            enough_flux = np.diff(np.r_[0, np.cumsum(flux >= min_flux)][indices])
+            width = np.diff(indices)
+            active = (width > 0) & (enough_energy >= .65 * width) & (enough_flux >= .25 * width)
+            changes = np.flatnonzero(np.diff(np.r_[False, active, False]))
+            return [[edges[i], edges[j]] for i, j in changes.reshape(-1, 2) if edges[j] - edges[i] >= 2.25]
+
+        self.runs = active_runs(energy_floor, flux_floor)
+        self.foreground = active_runs(.05, .015) if end_only else ()
         self.ends = [end for _, end in self.runs]
 
     def set_curve(self, profile):
@@ -49,18 +51,31 @@ class MusicGapRecovery:
         i = max(0, bisect_right(self.clock.seconds, second) - 1)
         return self.clock.beats[i] + Fraction(str((second - self.clock.seconds[i]) * self.clock.bpms[i] / 60.))
 
-    def window(self, after, proposed, end, occupied_until):
-        if self.end_only and (proposed is not None or self.curve is None):
+    def _resume_from(self, covered, confirmed, span):
+        # A loud passage can disprove an early EOS without being the first
+        # place worth writing. Allow quieter changing music before it, but
+        # never use that weaker evidence on its own to veto an ending.
+        for left, right in self.foreground:
+            start = max(covered, left)
+            while start < confirmed and start + span <= right:
+                if self._expected_onsets(start + span) - self._expected_onsets(start) >= 1.:
+                    return start
+                start += .5
+        return confirmed
+
+    def window(self, after, proposed, end, occupied_until, *, numeric_retry=False):
+        if self.end_only and ((proposed is not None and not numeric_retry) or self.curve is None):
             return None
         onset = max(0., self.clock.at(after)) if after >= 0 else 0.
         covered = max(onset, occupied_until)
         stop = min(self.duration, self.clock.at(proposed if proposed is not None else end))
         if self.end_only:
-            # A local edit boundary is not a proposed end of the song. Leave
-            # the same last eight seconds free as the optional EOS control.
-            if stop < self.duration - .01:
+            # A local edit boundary is not a proposed end of the song. A
+            # failed decimal close may also have turned into a distant beat.
+            # Require the same independent evidence *inside* that gap.
+            if self.clock.at(end) < self.duration - .01:
                 return None
-            stop = self.duration - 8.
+            stop = min(stop, self.duration - 8.)
         span = min(4., max(2.25, 8 * 60. / self.clock.bpm(max(0, after))))
         if stop - covered <= span:
             return None
@@ -87,6 +102,7 @@ class MusicGapRecovery:
                     if (more < deadline + span or
                             self._expected_onsets(more) - self._expected_onsets(deadline) < 1.):
                         continue
+                    start = self._resume_from(covered, start, span)
                 # Following a quiet bridge or a long Hold, resample where the
                 # music resumes. Apply the same activity and density checks
                 # before the first event, where there is no previous onset.

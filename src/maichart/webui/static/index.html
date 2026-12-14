@@ -475,6 +475,27 @@
       </select>
       <small id="levarePreparationHelp">从音符与同押的疏密变化学习提前铺垫和收束。无需安装 Chart;Gate，不强制补音。升级旧模型请选择「全部参数」并在新目录微调。</small>
     </label>
+    <label class="field" id="levarePhrasingField" hidden>采音与动作衔接（实验）
+      <select id="v2TrainLevarePhrasing">
+        <option value="auto" selected>自动（新训练关闭，已有模型沿用检查点）</option>
+        <option value="interval">启用，并预判下一次落音间隔</option>
+        <option value="on">启用</option>
+        <option value="off">关闭</option>
+      </select>
+      <small>学习哪里适合落音、起滑、到尾或松手。加选间隔预判后，结合前文节奏和音乐判断下一组隔多久出现。与乐句呼应一起使用时，还会参考之前相似乐句的停顿和长按、星轨时长。首次启用请选「全部参数」并在新目录微调。</small>
+    </label>
+    <label class="field" id="levareRepriseField" hidden>乐句呼应学习（实验）
+      <select id="v2TrainLevareReprise">
+        <option value="auto" selected>自动（新训练关闭，已有模型沿用检查点）</option>
+        <option value="paired">全部呼应，含整组走向与双押配对</option>
+        <option value="full">键型、星轨、走向与节奏时长</option>
+        <option value="rhythm">键型、星轨与节奏时长</option>
+        <option value="motion">键型、星轨与相对走向</option>
+        <option value="on">只参考键型和星轨</option>
+        <option value="off">关闭</option>
+      </select>
+      <small>同一乐句再次出现时，参考此前写出的键型、同押和星轨。走向允许旋转或镜像。节奏时长参考前次的间隔、分拍、长按和星轨时长，可单独搭配键型和星轨学习。「整组走向」从前面一串动作对齐起手，遇到规律扫键或交互时让原模型自己接。「双押配对」在确定要写第二颗 Tap 后，按第一颗的位置参考前文双押的间距和方向。与「落音间隔预判」一起启用呼应时，自动包含节奏时长。首次启用请在新目录微调，范围选「全部参数」。</small>
+    </label>
     <p class="field muted" id="levareTrainIntentNote" hidden>Levare v1 会从音乐和谱面学习全曲构思。</p>
     <label class="field">下一组动作预判（实验）<select id="v2TrainHandPlanPolicy"><option value="auto" selected>自动（沿用检查点，新模型关闭）</option><option value="contact_plan_v1">动作预判（原版）</option><option value="contact_memory_readout_v2">动作预判＋手顺读出</option><option value="contact_memory_v2">动作预判＋手顺读出与反馈</option><option value="off">关闭</option></select><small>手顺读出在每组写完后估计左右手和动作衔接。启用反馈后，下一组选择配置时可以引用它。已有连续事件模型可在新目录微调。</small></label>
     <label class="field" id="v2HandLimitField" hidden>手顺标注训练谱面上限<input type="number" id="v2TrainHandLabelLimit" min="0" step="1" placeholder="128"><small>0 为全量。上限只影响手顺弱标注，其余谱面仍按原用途学习。</small></label>
@@ -1403,8 +1424,9 @@
         <label class="checkbox-field" data-v2-phrase-search><input id="v2GenerateReuseCandidatePhrase" type="checkbox"><span>整段采用选中的写法（多候选加速）</span><small>每轮仍比较指定数量的草稿，选中后采用本次评分范围内的音符，再比较下一段。相同种子可能写出不同的谱面。</small></label>
         <label class="checkbox-field" data-v2-phrase-search><input id="v2GenerateConfigurationRecovery" type="checkbox"><span>连续单键试写（实验）</span><small>默认关闭。单键连打持续很久且音乐变化时，省略部分重复前文，保留拍点和同拍数量，额外试写配置。采用后暂时停用谱面参考，直到旧前文滑出上下文。</small></label>
         <label class="checkbox-field" data-v2-phrase-search><input id="v2GenerateEosSuppression" type="checkbox"><span>抑制提前结束（EOS）</span><small>降低歌曲中途结束整谱的概率，接近音频尾部时逐渐减弱。曲尾最后 8 秒由模型正常收束。</small></label>
+        <label class="checkbox-field" data-generation-family="levare_v2" hidden><input id="v2GenerateLevarePaceReview" type="checkbox"><span>复核持续过密（实验）</span><small id="levarePaceHelp">等间隔单点持续远超音乐预测时，回到开头比较另一种写法。保留起始拍位，只有更符合音乐预测且通过冲突检查的方案才会替换原稿。</small></label>
         <label class="checkbox-field" data-v2-phrase-search><input id="v2GenerateRecoverMusicGaps" type="checkbox"><span>修复曲中长空白</span><small>落音跳过持续有节奏的音乐时，重新采样下一组。保留安静段和长按、滑星占用的时间。</small></label>
-        <label class="checkbox-field" data-generation-family="levare_v1" hidden><input id="v2GenerateLevareReview" type="checkbox" checked><span>生成后检查并改稿</span><small>检查草稿的衔接和可打性。新版 Levare v2 还会在收尾时核对后续音乐和强化曲线，避免漏掉整段。曲中留白由“修复曲中长空白”单独控制。</small></label>
+        <label class="checkbox-field" data-generation-family="levare_v1" hidden><input id="v2GenerateLevareReview" type="checkbox" checked><span>生成后检查并改稿</span><small>检查草稿的衔接和可打性。启用强化曲线的新版 Levare v2 还会复核过早收尾和数字冲突导致的意外跳拍。「修复曲中长空白」可进一步复核其他留白。</small></label>
         <label class="field" data-v2-phrase-search data-v2-legacy-only>写完后自动精修薄弱段<select id="v2GenerateSelfRefine"><option value="off" selected>关闭（默认）</option><option value="worst_spans_v1">比较并重写少量片段（较慢）</option></select><small>对少量片段重新试写，比较手感与采音评分，并检查和前后配置是否冲突。</small></label>
         <label class="field" data-v2-phrase-search data-v2-legacy-only>每次打草稿长度（拍）<input id="v2GeneratePhraseBeats" type="number" min="1" max="16" step="0.5" value="4" required><small>每次往前试写几拍来评估顺畅度，默认 4 拍即可。</small></label>
         <label class="field" data-v2-phrase-search data-v2-legacy-only>每次定稿保留长度（拍）<input id="v2GeneratePhraseCommitBeats" type="number" min="0.5" max="16" step="0.5" value="2" required><small>试写 4 拍后先落笔定稿前 2 拍，再顺着往下写；不能超过左侧草稿长度。</small></label>

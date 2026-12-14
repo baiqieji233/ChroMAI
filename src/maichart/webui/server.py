@@ -165,11 +165,12 @@ class TaskState:
                 brief = {k: report[k] for k in fields if k in report}
                 for key, names in (('phrase_search', ('ranking_policy', 'rank_policy')),
                                    ('phrase_intent', ('status', 'requested', 'max_logit_shift', 'active_operations', 'learned_status', 'temperature', 'top_p')),
-                                   ('configuration_groups', ('enabled', 'events', 'observable', 'recognized', 'overlapping', 'changes', 'mean_confidence', 'changed_after_timing')),
+                                   ('configuration_groups', ('enabled', 'events', 'observable', 'recognized', 'overlapping', 'changes', 'mean_confidence', 'changed_after_timing', 'reprise', 'phrasing')),
                                    ('levare_preparation', ('enabled', 'policy', 'written_window_sec')),
                                    ('strict_inner', ('mode', 'status', 'error', 'confirmed', 'uncertain')),
                                    ('levare_review', ('status', 'accepted_transactions', 'remaining_reported_hard')),
                                    ('music_gap_recovery', ('policy', 'count')),
+                                   ('pace_review', ('policy', 'attempts', 'accepted')),
                                    ('rhythm_structure', ('context_refreshes', 'refreshes_with_reference', 'mean_reference_score'))):
                     if isinstance(report.get(key), dict):
                         brief[key] = {k: report[key][k] for k in names if k in report[key]}
@@ -305,6 +306,13 @@ class WebUIHandler(BaseHTTPRequestHandler):
                                               "levare_v1_generation": True,
                                               "levare_v2_training": True,
                                               "levare_v2_preparation": True,
+                                              "levare_v2_reprise": True,
+                                              "levare_v2_motion_reprise": True,
+                                              "levare_v2_time_reprise": True,
+                                              "levare_v2_partner": True,
+                                              "levare_v2_alignment": True,
+                                              "levare_v2_phrasing": True,
+                                              "levare_v2_interval": True,
                                               "levare_v2_generation": True,
                                               "strict_inner": True,
                                               "candidate_pools": True,
@@ -351,6 +359,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                                               "composer_v2_radar_style_guidance": True,
                                               "composer_v2_eos_suppression": True,
                                               "composer_v2_music_gap_recovery": True,
+                                              "levare_pace_review": True,
                                               "composer_v2_timing_calibration": True,
                                               "composer_v2_feasibility_options": True,
                                               "composer_v2_auto_quality": True,
