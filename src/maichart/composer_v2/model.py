@@ -1156,7 +1156,7 @@ class ComposerV2(nn.Module):
             future['intent_plan'] = cache['intent_plan']
         return {'logits':logits,**future,
                 **({'curve_rates':cache['curve_rates']} if 'curve_rates' in cache else {})}
-    def loss(self,output,batch):
+    def loss(self,output,batch,*,return_token_term=False):
         logits=output['logits'].float();labels=batch['labels'];active=labels.ne(-100)
         weights=batch.get('token_weights',active.float()).float()*active
         weights=weights*batch.get('sample_weight',weights.new_ones(weights.size(0)))[:,None]
@@ -1167,6 +1167,7 @@ class ComposerV2(nn.Module):
         else:
             costs=F.cross_entropy(logits.flatten(0,1),labels.flatten(),ignore_index=-100,reduction='none').reshape_as(weights)
         mass=weights.sum().clamp_min(1);loss=(costs*weights).sum()/mass
+        token_term=loss
         indices=labels.clamp_min(0)
         # index_select avoids the Intel XPU boolean advanced-index kernel;
         # flatten/reshape preserves exactly the original multidimensional lookup.
@@ -1235,8 +1236,17 @@ class ComposerV2(nn.Module):
                     metrics['hand_memory_evidence']=stats
             main_mass=weights.sum()
             total=(main_mass+batch.get('mechanics_mass',0.)).clamp_min(1.)
-            objective=(objective*main_mass+AUX_WEIGHT*hand_sum)/total
+            # The token numerator was divided by max(1, main_mass). Restore
+            # that same factor for a fractional-weight microbatch, but do not
+            # give a mechanics-only row any ordinary chart supervision.
+            credit = (torch.where(main_mass > 0, mass, main_mass)
+                      if 'levare_plan_domain' in batch else main_mass)
+            objective=(objective*credit+AUX_WEIGHT*hand_sum)/total
+            if return_token_term:
+                token_term=loss*credit/total
             metrics.update(loss=objective.detach(),hand_plan_sum=hand_sum.detach(),hand_plan_mass=hand_mass.detach())
+        if return_token_term:
+            return objective,metrics,token_term
         return objective,metrics
 
 

@@ -11,7 +11,7 @@ const V2_INHERITED_LEARNING_FIELDS = [...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_
   ...V2_PREFIX_FIELDS, 'music_context', 'onset_readout', 'intensity_curve', 'rhythm_structure', 'timing_recovery', 'slide_route_learning', 'lr_decay_end_step', 'intent_policy', 'training_window_events'];
 COMPOSER_V2_FIELDS.push(...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_DEVELOPMENT_FIELDS, 'lr_decay_end_step', 'intent_policy', ...V2_PREFIX_FIELDS);
 COMPOSER_V2_FIELDS.push('slide_route_learning', 'hand_label_workers', 'training_window_events', 'validation_every_saves');
-const LEVARE_GROUP_FIELDS = ['levare_preparation','levare_reprise','levare_phrasing'];
+const LEVARE_GROUP_FIELDS = ['levare_preparation','levare_reprise','levare_phrasing','levare_demonstrations','levare_auxiliary_scale'];
 function repriseLabel(config) {
   return ["键型", "星轨", config?.levare_motion_reprise && "走向",
     (config?.levare_response || config?.levare_interval) && "节奏时长", config?.levare_alignment && "整组走向", config?.levare_partner && "双押配对"].filter(Boolean).join("、");
@@ -48,6 +48,8 @@ function composerV2TrainingPayload(options={}) {
   for(const key of V2_PREFIX_FIELDS)strings.add(key);
   for(const key of COMPOSER_V2_FIELDS) {
     if(LEVARE_GROUP_FIELDS.includes(key) && payload.model_family!=='levare_v2')continue;
+    if(['levare_demonstrations','levare_auxiliary_scale'].includes(key)
+        && (payload.mode!=='finetune' || element('#'+v2FieldId(key))?.disabled))continue;
     if(key==='song_layers' && payload.mode!=='fresh')continue;
     const raw=valueOrDefault("#"+v2FieldId(key),"").trim();
     if (['musical_context','musical_context_probability','timing_recovery'].includes(key)
@@ -619,6 +621,8 @@ function applyComposerV2Inspection(data) {
   saved.finetune_scope = data.training_contract?.finetune_scope ?? 'all';
   saved.slide_route_learning = data.training_contract?.slide_route_learning ?? 'off';
   for (const key of LEVARE_GROUP_FIELDS) saved[key] = data.model_config?.[key] ? 'on' : 'off';
+  saved.levare_demonstrations = data.training_contract?.levare?.demonstrations ?? "auto";
+  saved.levare_auxiliary_scale = data.training_contract?.levare?.auxiliary_scale ?? 1;
   if (data.model_config?.levare_interval) saved.levare_phrasing = "interval";
   if (data.model_config?.levare_motion_reprise) saved.levare_reprise = "motion";
   if (data.model_config?.levare_response && !data.model_config?.levare_interval)
@@ -1120,8 +1124,12 @@ function composerV2TrainingView(task) {
   if(complete)addEpoch(complete);
   addSlideStep(metrics);
   if(checkpointValidation)addValidation(checkpointValidation);
-  const validationHistory=[...validationChecks.values()].sort((a,b)=>Number(a.optimizer_steps)-Number(b.optimizer_steps));
   const history=[...epochs.values()].sort((a,b)=>Number(a.epoch)-Number(b.epoch));
+  // The epoch-end pass uses the same holdout as an intermediate check.
+  // An epoch without validation must never replace a real measurement.
+  for(const row of history)if(trainingMetricNumber(row,'validation_loss')!==null)addValidation(row);
+  const validationHistory=[...validationChecks.values()].sort((a,b)=>Number(a.optimizer_steps)-Number(b.optimizer_steps));
+  checkpointValidation=validationHistory.at(-1)??checkpointValidation;
   const stage=result.composer_v2_stage||(lastPrefix==='composer_v2_checkpoint'?'checkpoint':lastStage)||progress.stage||runtime.stage||'queued';
   const target=trainingMetricNumber(result,'epoch_target')??trainingMetricNumber(runtime,'epoch_target')??trainingMetricNumber(result.effective_settings||{},'epochs');
   const finished=trainingMetricNumber(complete,'epoch')||0;
@@ -1209,11 +1217,15 @@ function composerV2TrainingView(task) {
     ['时间 token loss（同一累计范围）',show(n(metrics,'time_loss'))],
     ['拍内落点 loss',show(n(metrics,'phase_loss'))],
     ['配置 token loss（同一累计范围）',show(n(metrics,'component_loss'))],
+    ...(n(metrics,'levare_demo_probability')===null?[]:[['最近一步原谱构思示范概率（上限）',show(n(metrics,'levare_demo_probability')*100,2)+'%']]),
+    ...(n(metrics,'levare_auxiliary_scale')===null?[]:[['辅助任务比重',show(n(metrics,'levare_auxiliary_scale'),2)+' 倍']]),
+    ...(n(metrics,'full_strength_objective_loss')===null?[]:[['按原比重计算的总目标（仅对照）',show(n(metrics,'full_strength_objective_loss'))]]),
     [`完整轮训练 loss（${latestEpoch}）`,show(trainEpoch)],
     [`验证 loss（${latestEpoch}）`,show(n(complete,'validation_loss'))],
     [`验证拍内落点 loss（${latestEpoch}）`,show(n(complete,'validation_phase_loss'))],
     ['最近固定验证步',show(n(checkpointValidation,'optimizer_steps'),0)],
     ['固定片段验证 loss',show(n(checkpointValidation,'validation_loss'))],
+    ['固定片段配置 loss（无构思示范）',show(n(checkpointValidation,'validation_component_loss'))],
     ['固定片段非相位时序 loss',show(n(checkpointValidation,'validation_nonphase_time_loss'))],
     ['固定片段拍内落点 loss',show(n(checkpointValidation,'validation_phase_loss'))],
     ['best 选择依据',bestBasis.startsWith('validation')?'独立开发集验证 loss':bestBasis.endsWith('_validation_unavailable')?'训练 loss（开发集无可评估片段）':bestBasis.startsWith('training')?'训练 loss（未配置验证集）':'等待记录'],
@@ -1655,12 +1667,12 @@ function renderComposerV2TrainingMetrics(task,panel,source,groups) {
     const heading=document.createElement('h4');heading.textContent='最近固定片段验证';card.appendChild(heading);
     const table=document.createElement('table');table.className='v2-epoch-table';
     const header=document.createElement('tr');
-    for(const label of ['更新步','验证 loss','非相位时序 loss','拍内落点 loss']){const th=document.createElement('th');th.textContent=label;header.appendChild(th);}
+    for(const label of ['更新步','验证 loss','配置 loss','非相位时序 loss','拍内落点 loss']){const th=document.createElement('th');th.textContent=label;header.appendChild(th);}
     const thead=document.createElement('thead');thead.appendChild(header);table.appendChild(thead);
     const body=document.createElement('tbody');
     for(const row of view.validationHistory.slice(-10)) {
       const tr=document.createElement('tr');
-      const values=[row.optimizer_steps,...['validation_loss','validation_nonphase_time_loss','validation_phase_loss'].map(key=>{
+      const values=[row.optimizer_steps,...['validation_loss','validation_component_loss','validation_nonphase_time_loss','validation_phase_loss'].map(key=>{
         const value=trainingMetricNumber(row,key);return value===null?'未记录':value.toFixed(4);
       })];
       for(const value of values){const td=document.createElement('td');td.textContent=String(value);tr.appendChild(td);}
@@ -2525,6 +2537,8 @@ const recommendedLearning = {
   v2TrainMusicContext: "auto", v2TrainRhythmStructure: "auto", v2TrainOnsetReadout: "auto",
   v2TrainIntensityCurve: "auto", v2TrainSlideRouteLearning: "auto", v2TrainLevarePreparation: "auto",
   v2TrainLevareReprise: "auto", v2TrainLevarePhrasing: "auto",
+  v2TrainLevareDemonstrations: "auto",
+  v2TrainLevareAuxiliaryScale: "1",
   v2TrainFutureConfigurationPolicy: "auto", v2TrainFutureConfigurationWeight: "0.05",
   v2TrainMusicalContext: "auto", v2TrainMusicalContextProbability: "0.25",
   v2TrainMusicalRelationPolicy: "auto", v2TrainMusicalRelationFraction: "0.3",
@@ -4877,6 +4891,43 @@ function updateTrainingControls() {
   if (restoreLearning) restoreLearning.disabled = v2Resume;
   const targetEvents = element('#v2TrainTrainingWindowEvents');
   const inspection = checkpointInspection.key === currentCheckpointKey() ? checkpointInspection.data : null;
+  // An upgrade may reset an unavailable scope. Resolve it before deciding
+  // which learning and demonstration controls apply to the submitted job.
+  const scope=element('#v2TrainFinetuneScope');
+  if (scope) {
+    scope.disabled = currentTrainingMode() !== 'finetune';
+    const upgrade = groupFamily && currentTrainingMode() === 'finetune' && inspection?.target_family === 'levare_v2';
+    for (const option of scope.querySelectorAll('option[value="music_reading"], option[value="levare_selection"]')) {
+      option.disabled = upgrade;
+      if (upgrade && scope.value === option.value) scope.value = 'auto';
+    }
+    for(const option of scope.querySelectorAll('option[value^="levare_"]')) {
+      option.hidden = !levare || (groupFamily && option.value !== "levare_selection");
+      if(option.hidden && scope.value===option.value)scope.value='auto';
+    }
+    const learnedHelp=element('#v2TrainFinetuneHelp');
+    if (learnedHelp) learnedHelp.textContent = groupFamily
+      ? "从 Levare v1 或旧版 v2 升级请选择自动或全部参数，保存到新目录。首次升级时，新增的配置组、成稿记忆或铺垫模块可使用最高 20 倍学习率，上限 0.0002。已有参数沿用你设置的学习率。"
+      : currentModelFamily()==='levare_v1'
+      ? '先用人写的谱训练「学整段写法」。再用保存的检查点训练「听歌选写法」，教模型判断每段音乐适合怎么写。'
+      : '首次在已有模型启用编排构思时，自动只训练构思模块，沿用检查点已有的音乐、写法和音频设置。';
+    const intentOnly = scope.querySelector('option[value="intent_only"]');
+    if (intentOnly) {
+      intentOnly.disabled = levare;
+      if (intentOnly.disabled && scope.value === "intent_only") scope.value = "auto";
+    }
+  }
+  for (const name of ["Demonstrations", "AuxiliaryScale"]) {
+    const field = element("#levare" + name + "Field");
+    const control = element("#v2TrainLevare" + name);
+    if (!field || !control) continue;
+    const enabled = groupFamily && currentTrainingMode() === "finetune"
+      && ["auto", "all", "music_reading"].includes(valueOrDefault("#v2TrainFinetuneScope", "auto"));
+    field.hidden = !enabled && !(groupFamily && v2Resume);
+    control.disabled = !enabled;
+    if (name === "Demonstrations") control.querySelector('[value="auto"]').textContent = v2Resume
+      ? "沿用原任务的示范进度" : "自动（本次微调从 50% 逐渐降至 0）";
+  }
   if (targetEvents && currentTrainingMode() !== 'fresh' && inspection?.valid
       && inspection.model_config?.sequence_policy !== 'continuous_events_v1') {
     targetEvents.disabled = true;
@@ -4985,30 +5036,6 @@ function updateTrainingControls() {
   for(const [policy, number] of [['MusicalRelationPolicy','MusicalRelationFraction'], ['FutureConfigurationPolicy','FutureConfigurationWeight']]) {
     const input=element('#v2Train'+number);
     if(input && element('#v2Train'+policy)?.value==='off')input.disabled=true;
-  }
-  const scope=element('#v2TrainFinetuneScope');
-  if (scope) {
-    scope.disabled = currentTrainingMode() !== 'finetune';
-    const upgrade = groupFamily && currentTrainingMode() === 'finetune' && inspection?.target_family === 'levare_v2';
-    for (const option of scope.querySelectorAll('option[value="music_reading"], option[value="levare_selection"]')) {
-      option.disabled = upgrade;
-      if (upgrade && scope.value === option.value) scope.value = 'auto';
-    }
-    for(const option of scope.querySelectorAll('option[value^="levare_"]')) {
-      option.hidden = !levare || (groupFamily && option.value !== "levare_selection");
-      if(option.hidden && scope.value===option.value)scope.value='auto';
-    }
-    const learnedHelp=element('#v2TrainFinetuneHelp');
-    if (learnedHelp) learnedHelp.textContent = groupFamily
-      ? "从 Levare v1 或旧版 v2 升级请选择自动或全部参数，保存到新目录。首次升级时，新增的配置组、成稿记忆或铺垫模块可使用最高 20 倍学习率，上限 0.0002。已有参数沿用你设置的学习率。"
-      : currentModelFamily()==='levare_v1'
-      ? '先用人写的谱训练「学整段写法」。再用保存的检查点训练「听歌选写法」，教模型判断每段音乐适合怎么写。'
-      : '首次在已有模型启用编排构思时，自动只训练构思模块，沿用检查点已有的音乐、写法和音频设置。';
-    const intentOnly = scope.querySelector('option[value="intent_only"]');
-    if (intentOnly) {
-      intentOnly.disabled = levare;
-      if (intentOnly.disabled && scope.value === "intent_only") scope.value = "auto";
-    }
   }
   if (v2LocalAudio && v2Resume) v2LocalAudio.title='断点续训沿用检查点。可以在新目录微调时改为相邻两拍共享。';
   const v2LocalAudioHelp=element('#v2TrainLocalAudioBlockHelp');
@@ -7754,6 +7781,10 @@ async function submitTrain(options = {}) {
     if(options.autoPreprocess)throw new Error("请先准备训练清单。");
     const backend=await api("/api/status");
     if (payload.model_family === "levare_v2" && !backend.training_capabilities?.levare_v2_training) throw new Error("请重启 WebUI 后台以载入 Levare v2 训练。");
+    if (payload.levare_demonstrations === "off" && !backend.training_capabilities?.levare_v2_demonstrations)
+      throw new Error("请重启 WebUI 后台以支持关闭原谱构思示范。");
+    if (Number(payload.levare_auxiliary_scale) < 1 && !backend.training_capabilities?.levare_v2_auxiliary_scale)
+      throw new Error("请重启 WebUI 后台以支持调整辅助任务比重。");
     if (payload.model_family === "levare_v2" && !backend.training_capabilities?.levare_v2_preparation
         && (payload.levare_preparation === "on" || (payload.mode === "fresh" && payload.levare_preparation !== "off")))
       throw new Error("请重启 WebUI 后台以载入局部压力与铺垫学习。");

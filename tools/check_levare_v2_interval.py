@@ -76,6 +76,21 @@ def forecast(device):
     assert votes.shape == (2, steps+1, COUNT) and not votes.count_nonzero()
     loss = obj.objective(prior, heard, batch)['levare_interval_loss']
     (loss + votes[..., 0].sum()).backward()
+    support = torch.ones((2, steps), dtype=torch.bool, device=device)
+    support[:, 4:6] = False
+    weighted = dict(batch, levare_interval_support=support,
+                    sample_weight=torch.tensor([1., 1.6], device=device))
+    identical = torch.zeros_like(prior, requires_grad=True)
+    measure = obj.objective(identical, identical, weighted)['levare_interval_loss']
+    grad, = torch.autograd.grad(measure, identical)
+    assert grad[0].abs().sum() > 0 and not grad[:, 4:6].count_nonzero()
+    torch.testing.assert_close(grad[1], 1.6 * grad[0])
+    weighted['mechanics_rows'] = torch.tensor([False, True], device=device)
+    measure = obj.objective(identical, identical, weighted)['levare_interval_loss']
+    assert not torch.autograd.grad(measure, identical)[0][1].count_nonzero()
+    obj.eval()
+    assert obj.objective(identical, identical, weighted)['levare_interval_stats'][0] == steps - 3
+    obj.train()
     for name, param in obj.named_parameters():
         assert param.grad is not None and torch.isfinite(param.grad).all(), name
     assert obj.gain.grad.abs().item() > 0.

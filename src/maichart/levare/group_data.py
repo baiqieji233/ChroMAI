@@ -57,7 +57,7 @@ PARALLEL_WIDTH = len(PARALLEL_INDEX)
 STARTS = (*PATTERNS, *PARALLEL_RELATIONS)
 
 
-def movement_starts(rows, approved):
+def movement_starts(rows, approved, *, legacy_supervision=False):
     """Teacher-only labels at the FIRST hit of a newly witnessed movement.
 
     A run needs two steps. An alternation needs two observations per strand.
@@ -74,8 +74,15 @@ def movement_starts(rows, approved):
         if len(rows) <= steps:
             continue
         valid = unknown[steps+1:] == unknown[:-steps-1]
-        first = evidence[steps:, columns] & ~evidence[steps-1:-1, columns]
-        starts[:-steps, columns] = np.where(valid[:, None], first, -1)
+        witnessed = evidence[steps:, columns]
+        first = witnessed & ~evidence[steps-1:-1, columns]
+        known = valid[:, None]
+        if not legacy_supervision:
+            # A positive run needs one more observation to tell an opening
+            # from a continuation. A missing predecessor is not a boundary.
+            previous = np.r_[True, supported[:-steps-1]]
+            known = known & (previous[:, None] | ~witnessed)
+        starts[:-steps, columns] = np.where(known, first, -1)
     return starts
 
 
@@ -513,7 +520,8 @@ class LevareV2Dataset(LevareDataset):
 
     def __init__(self, *args, parallel_sweeps=False, author_context=False, preparation=False,
                  reprise=False, phrasing=False, motion_reprise=False, interval=False, response=False,
-                 partner=False, alignment=False, **kwargs):
+                 partner=False, alignment=False, legacy_supervision=False, **kwargs):
+        self.legacy_supervision = legacy_supervision
         if (reprise or phrasing) and not author_context:
             raise ValueError('乐句呼应与采音学习需要 Levare v2 的成稿记忆')
         self.reprise = reprise
@@ -596,7 +604,7 @@ class LevareV2Dataset(LevareDataset):
                 visible = np.logical_and.accumulate(visible[:, ::-1], axis=1)[:, ::-1]
                 pieces.append(rows[at.clip(min=0)] * visible[..., None])
                 if with_starts:
-                    openings.append(movement_starts(rows, approved)[eligible[indices]])
+                    openings.append(movement_starts(rows, approved, legacy_supervision=self.legacy_supervision)[eligible[indices]])
         examples = torch.from_numpy(np.concatenate(pieces)).float() if pieces else None
         if with_starts:
             return examples, (torch.from_numpy(np.concatenate(openings)) if openings else None)
@@ -647,7 +655,8 @@ class LevareV2Dataset(LevareDataset):
                 song = self.songs[slot]
                 times = song.clock.at_floats([float(p.beat) for p in song.points])
                 facts = self._facts(song)
-                starts = movement_starts(facts, _quality_curve(song, times) > 0)
+                approved = _quality_curve(song, times) > 0
+                starts = movement_starts(facts, approved, legacy_supervision=self.legacy_supervision)
                 extra = (self._preparation_examples(song, facts, starts, times, item['levare_prep_seconds'].numpy())
                          if self.preparation else None)
                 pulse = None
@@ -658,11 +667,16 @@ class LevareV2Dataset(LevareDataset):
                 if self.score_only:
                     from .continuity import markers
                     held_out = markers(song, facts, self.codec, 0, len(song.points), _quality_curve)
-                self._start_targets[slot] = (starts, extra, pulse, held_out)
+                # Forecast a gap only if both ends are authorized, even when
+                # the previous event belongs to the preceding loader slice.
+                intervals = np.r_[False, approved[1:] & approved[:-1]]
+                self._start_targets[slot] = (starts, extra, pulse, held_out, intervals)
                 if len(self._start_targets) > 64:
                     self._start_targets.popitem(last=False)
             self._start_targets.move_to_end(slot)
-            starts, extra, pulse, held_out = self._start_targets[slot]
+            starts, extra, pulse, held_out, intervals = self._start_targets[slot]
+            if self.interval and not self.legacy_supervision:
+                item['levare_interval_support'] = torch.from_numpy(intervals[begin:self.ranges[index]])
             if self.score_only and held_out is not None:
                 item['levare_validation_marks'] = held_out[begin:self.ranges[index]]
             if pulse is not None:

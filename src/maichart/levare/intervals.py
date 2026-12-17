@@ -199,6 +199,11 @@ class IntervalForecast(nn.Module):
         target = torch.where(distance < 2.e-4, nearest, COUNT)
         valid = batch['levare_group_facts'][:, HISTORY-1:-1, FIELD['valid']]
         weight = batch['levare_group_weight'][:, :-1].float() * valid
+        if 'levare_interval_support' in batch:
+            current = batch['levare_group_facts'][:, HISTORY:, FIELD['valid']]
+            weight = weight * current * batch['levare_interval_support'] * batch['sample_weight'][:, None]
+            if 'mechanics_rows' in batch:
+                weight = weight * ~batch['mechanics_rows'][:, None]
         mass = weight.sum()
 
         def error(values):

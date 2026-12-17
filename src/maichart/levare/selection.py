@@ -86,22 +86,28 @@ class ActionSelector(nn.Module):
         return torch.where((codes == HOLD) | (codes == SLIDE), end.maximum(beats), float('inf'))
 
     @staticmethod
-    def loss(logits, occurrence, targets, observed, song_weight, sweep_support=None):
+    def loss(logits, occurrence, targets, observed, song_weight, sweep_support=None, known=None):
         # Case versus background: compare each kind of observed transition to
         # arbitrary approved positions in the SAME recording. A track-wide
         # constant carries no evidence for preferring one position to another.
-        positive = targets * observed[..., None]
+        available = observed[..., None]
+        if known is not None:
+            available = available & known
+        positive = targets * available
         mass = positive.sum(1)
         count = (positive > 0).sum(1)
         witness = (F.softplus(-logits) * positive).sum(1) / mass.clamp_min(1e-6)
-        background = (F.softplus(logits) * observed[..., None]).sum(1) / observed.sum(1, keepdim=True).clamp_min(1)
+        background = (F.softplus(logits) * available).sum(1) / available.sum(1).clamp_min(1)
         weight = song_weight[:, None] * mass / count.clamp_min(1).sqrt()
         contrast = ((witness + background) * weight).sum() / weight.sum().clamp_min(1e-6)
         coverage = song_weight[:, None] * observed
         presence = (targets > 0).float()
         if sweep_support is not None:
             presence[..., SWEEP-1] = sweep_support
-        actual = F.binary_cross_entropy_with_logits(occurrence, presence, reduction='none').mean(-1)
+        actual = F.binary_cross_entropy_with_logits(occurrence, presence, reduction='none')
+        if known is not None:
+            actual = actual * known
+        actual = actual.mean(-1)
         return contrast + (actual * coverage).sum() / coverage.sum().clamp_min(1e-6)
 
 

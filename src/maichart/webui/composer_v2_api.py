@@ -516,6 +516,11 @@ def start_train(handler,payload,*,runtime):
     scope = resolve_finetune_scope(scope_requested, parent_contract, resume=mode == 'resume',
                                    initialized=mode == 'finetune', intent_policy=intent,
                                    previous_intent=fixed.get('intent_policy', 'off') if parent else 'off', family=family)
+    from maichart.levare.family import resolve_auxiliary_scale, resolve_demonstrations
+    demonstrations = resolve_demonstrations(payload.get('levare_demonstrations', 'auto'),
+                                            family, mode, scope, parent_contract)
+    auxiliary_scale = resolve_auxiliary_scale(payload.get('levare_auxiliary_scale'),
+                                              family, mode, scope, parent_contract)
     if scope == 'levare_selection' and not (fixed or {}).get('levare_action_grounding'):
         raise ValueError('仅训练选择器需要已有动作编码的 Levare 检查点')
     if scope == PHRASE_SELECTOR and not checked.get('training_capabilities', {}).get('levare_phrase_writer'):
@@ -661,6 +666,13 @@ def start_train(handler,payload,*,runtime):
     if route_requested != 'auto':
         _arg(args, '--slide-route-learning', route_requested)
     prep_requested = payload.get('levare_preparation', 'auto')
+    if family == LEVARE_V2_FAMILY:
+        settings['levare_demonstrations'] = demonstrations
+        settings['levare_auxiliary_scale'] = auxiliary_scale
+        if auxiliary_scale != 1.:
+            _arg(args, '--levare-auxiliary-scale', auxiliary_scale)
+        if demonstrations == 'off':
+            _arg(args, '--levare-demonstrations', demonstrations)
     prep = resolve_preparation(prep_requested, family, mode, fixed if parent else None, scope)
     music = music_learning_options(payload, family, mode, fixed if parent else None, scope)
     for key in ('levare_reprise', 'levare_phrasing'):

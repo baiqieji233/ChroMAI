@@ -88,6 +88,8 @@ def check(root):
                 assert not api._estimate_model(payload, mode)[0].levare_local_norm
                 payload['levare_reprise'] = 'motion'
                 payload['levare_phrasing'] = 'interval'
+                payload['levare_demonstrations'] = 'off'
+                payload['levare_auxiliary_scale'] = '0.25'
             api.start_train(handler, payload, runtime=runtime)
             args, kwargs = runtime._run_subprocess_task.call_args
             cli = train.parser().parse_args(args[1][2:])
@@ -95,6 +97,10 @@ def check(root):
             assert cli.levare_preparation == ('on' if mode == 'finetune' else 'auto')
             assert cli.levare_reprise == ('motion' if mode == 'finetune' else 'auto')
             assert cli.levare_phrasing == ('interval' if mode == 'finetune' else 'auto')
+            assert cli.levare_demonstrations == ('off' if mode == 'finetune' else 'auto')
+            assert cli.levare_auxiliary_scale == (.25 if mode == 'finetune' else None)
+            assert args[0].result['effective_settings']['levare_auxiliary_scale'] == (.25 if mode == 'finetune' else 1.)
+            assert args[0].result['effective_settings']['levare_demonstrations'] == cli.levare_demonstrations
             assert args[0].result["effective_settings"]["levare_phrasing"] == ('interval' if mode == 'finetune' else 'off')
             assert args[0].result["effective_settings"]["levare_reprise"] == ('motion' if mode == 'finetune' else 'off')
             assert args[0].result["effective_settings"]["levare_preparation"] == 'on'

@@ -170,6 +170,11 @@ def teacher_forced(args):
         raise ValueError('评估时选择的模型族与检查点不同')
     config = ComposerV2Config.from_dict(payload['model_config'])
     continuity_requested = getattr(args, 'continuity', False)
+    demo_probe = getattr(args, 'levare_finetune_probe', False)
+    if demo_probe and (not config.levare_author_context or not checkpoint['configuration_groups']):
+        raise ValueError('构思示范对照需要已训练配置组和成稿记忆的 Levare v2 检查点。')
+    if demo_probe and getattr(args, 'writing_probe', False):
+        raise ValueError('请将构思示范对照与音乐写法对照分开运行。')
     if continuity_requested and not getattr(config, 'levare_author_context', False):
         raise ValueError('跟随与变化对照需要带成稿记忆的 Levare v2 检查点')
     if config.sequence_policy != 'continuous_events_v1':
@@ -188,8 +193,18 @@ def teacher_forced(args):
                 'local_audio_block_beats','future_configuration_policy','spatial_policy','hand_plan_policy'):
         options[key] = getattr(config, key)
     from . import chart_dialect
-    from maichart.levare.family import group_options
+    from maichart.levare.family import LEVARE_V2_FAMILY, group_options, supervision_weight_policy
     options.update(group_options(config))
+    if family == LEVARE_V2_FAMILY:
+        from .train import resolve_zero_unmarked_policy
+        # The paired readout and the ordinary readout must see the same
+        # approved notes as fixed validation. Never grade mechanics-only data.
+        options.update(auto_quality_policy=contract.get('auto_quality_policy', 'off'),
+                       full_sources_only=config.hand_plan_policy != 'off',
+                       reviewed_reference_policy=contract.get('reviewed_reference_policy', 'off'),
+                       reference_quality_policy=contract.get('reference_quality_policy', 'legacy_v1'),
+                       zero_unmarked_policy=resolve_zero_unmarked_policy(contract, resume=True),
+                       legacy_supervision=supervision_weight_policy(contract, resume=True) is None)
     options['dialect_policy'] = contract.get('chart_dialect', chart_dialect.LEGACY_STRICT_POLICY)
     from .difficulty import FITTED_SOURCES, make_scorer, resolve_selection
     selection = resolve_selection(parent=contract, resume=True)
@@ -218,6 +233,9 @@ def teacher_forced(args):
             song.level, policy=config.condition_policy, max_level=dataset.max_condition_level)
     model = build_model(config, codec).cpu().eval()
     model.load_state_dict(payload['model_state_dict'], strict=True)
+    if demo_probe:
+        from maichart.levare.finetune_probe import FinetuneProbe
+        demonstrations = FinetuneProbe(model)
     probe_requested = getattr(args,'writing_probe',False)
     probe_enabled = probe_requested and hasattr(model,'local_writing')
     probe_errors, probe_metrics, probe_windows = Counter(), {}, 0
@@ -245,7 +263,9 @@ def teacher_forced(args):
                     batch['levare_score_only'] = True
                 if hasattr(model, 'levare_group'):
                     batch['group_ready'] = checkpoint['configuration_groups']
-                if probe_enabled:
+                if demo_probe:
+                    logits = demonstrations.measure(batch, dataset, song, begin, end)
+                elif probe_enabled:
                     from .writing_probe import compare as compare_writing
                     logits, errors, execution = compare_writing(model,dataset,song,song_index,item,batch)
                     probe_errors.update(errors)
@@ -330,6 +350,8 @@ def teacher_forced(args):
     probe = (writing_summary(probe_errors,probe_metrics,probe_windows) if probe_enabled else
              dict(status='unsupported_checkpoint' if probe_requested else 'off'))
     details = {}
+    if demo_probe:
+        details['levare_finetune_probe'] = demonstrations.summary()
     if continuity_totals is not None:
         changes = continuity.summary(continuity_totals)
         if probe_enabled:
@@ -485,6 +507,8 @@ def build_parser():
     teacher.add_argument('--cpu-threads', type=int, default=defaults['cpu_threads'])
     teacher.add_argument('--timing-rollouts', type=int, default=defaults['timing_rollouts'])
     teacher.add_argument('--writing-probe', action='store_true', help='Compare local musical plans and execution on the same held-out prefixes')
+    teacher.add_argument('--levare-finetune-probe', action='store_true',
+                         help='Compare unassisted and local-demonstration readouts on the same Levare v2 examples')
     teacher.add_argument('--continuity', action='store_true',
                          help='Check exact beats and transitions on Levare v2 without running alternate decodes')
     teacher.add_argument('--output', required=True)

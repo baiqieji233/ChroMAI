@@ -29,6 +29,20 @@ const persisted = view({status:'running', result:{epoch_target:20, composer_v2_t
 assert.equal(card(persisted, '最近固定验证步'), '1000');
 assert.equal(card(persisted, '固定片段非相位时序 loss'), '0.7000');
 assert.equal(persisted.validationHistory.length, 2);
+const lastEpoch = {stage:'epoch_complete', epoch:3, optimizer_steps:3060,
+  validation_loss:.212367, validation_component_loss:.333};
+for (const result of [
+  {composer_v2_checkpoint_validation:rows[1], composer_v2_epoch_metrics:lastEpoch},
+  {composer_v2_validation_history:rows, composer_v2_epoch_history:[lastEpoch],
+    composer_v2_epoch_metrics:{epoch:4, optimizer_steps:4080, validation_loss:null}},
+]) {
+  const latest = view({status:'running', result:{...result,
+    composer_v2_training_metrics:{...training, levare_demo_probability:0}}});
+  assert.equal(card(latest,'最近固定验证步'),'3060');
+  assert.equal(card(latest,'固定片段配置 loss（无构思示范）'),'0.3330');
+  assert.equal(card(latest,'最近一步原谱构思示范概率（上限）'),'0.00%');
+  assert.equal(latest.validationHistory.at(-1).optimizer_steps,3060);
+}
 const older = view({status:'running', result:{epoch_target:20}, logs:[training,...rows,rows[1]]
   .map(row=>'[12:00:00] composer_v2_progress '+JSON.stringify(row))});
 assert.equal(card(older, '固定片段验证 loss'), '0.9000');
@@ -147,6 +161,24 @@ fields['#modelFamily']={value:'levare_v2'};
 const form = {element:key=>fields[key],currentTrainingMode:()=> 'fresh',markActivePresetChip(){},
   updateTrainingControls(){},invalidateTrainingSourcePreview(){},saveSettings(){},window:{},
   currentModelFamily:()=> 'levare_v2',composerFamilyLabel:()=> 'Levare v2'};
+const uiTraining = source.slice(0,source.indexOf('function assertV2AutoQualitySources('));
+const trainInputs = {'#v2TrainLevareDemonstrations':'off','#v2TrainLevareAuxiliaryScale':'0.25'};
+function readTraining(family,mode,disabled=false) {
+  return vm.runInNewContext(uiTraining+'\ncomposerV2TrainingPayload()', {
+    currentModelFamily:()=>family, currentTrainingMode:()=>mode,
+    trainingSourcePaths:()=>({}),selectedTrainingManifests:()=>[],
+    checkedOrDefault:(_,fallback)=>fallback,element:()=>({disabled}),
+    valueOrDefault:(id,fallback)=>trainInputs[id]??fallback,
+  });
+}
+const fine = readTraining('levare_v2','finetune');
+assert.equal(fine.levare_demonstrations,'off');
+assert.equal(Number(fine.levare_auxiliary_scale),.25);
+for (const other of [readTraining('levare_v2','fresh'),readTraining('levare_v2','resume'),
+                     readTraining('levare_v2','finetune',true),readTraining('levare_v1','finetune'),
+                     readTraining('chart_composer_v2','finetune')]) {
+  assert.ok(!('levare_demonstrations' in other) && !('levare_auxiliary_scale' in other));
+}
 const setup = source.slice(source.indexOf('const recommendedLearning ='),source.indexOf('function migrateComposerV2ReleaseDefaults'))+
   extract('applyControlMap','applyAutoQualityPreset')+
   source.slice(source.indexOf('const V2_TRAIN_SMOKE_PLAN'),source.indexOf('function applyV2GenPreset'));

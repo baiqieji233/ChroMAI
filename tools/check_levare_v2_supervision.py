@@ -114,6 +114,34 @@ def check_slide_heads():
                 group_data._describe.cache_clear()
 
 
+def check_weighted_objective():
+    codec = StreamCodec.fit(['1', '2'])
+    config = ComposerV2Config(d_model=32, nhead=4, layers=1, dim_feedforward=64,
+                              audio_layers=1, song_layers=1, dropout=0., audio_backend='native',
+                              sequence_policy='continuous_events_v1', family='levare_v2',
+                              levare_action_grounding=True, levare_action_selection=True, max_tokens=256)
+    model = build_model(config, codec).train()
+    logits = torch.randn(1, 1, codec.vocab_size, requires_grad=True)
+    auxiliary = torch.tensor(3., requires_grad=True)
+    batch = dict(labels=torch.tensor([[codec.ids['P:1']]]), sample_weight=torch.tensor([.5]),
+                 levare_plan_domain=torch.ones(1, 1, dtype=torch.bool))
+    output = dict(logits=logits, levare_plan_loss=auxiliary, hand_prediction=())
+    ce = .5 * F.cross_entropy(logits[0], batch['labels'][0])
+    with patch('maichart.composer_v2.hand_plan.supervision', return_value=(torch.tensor(0.), torch.tensor(0.))):
+        normal, reference = model.loss(output, batch)
+        torch.testing.assert_close(normal, ce + .12 * auxiliary)
+        model.auxiliary_scale = .25
+        reduced, metrics = model.loss(output, batch)
+        torch.testing.assert_close(metrics['full_strength_objective'], normal)
+        torch.testing.assert_close(metrics['component_loss'], reference['component_loss'])
+        expected, full_aux = torch.autograd.grad(normal, (logits, auxiliary))
+        actual, small_aux = torch.autograd.grad(reduced, (logits, auxiliary))
+        torch.testing.assert_close(expected, actual)
+        torch.testing.assert_close(small_aux, .25 * full_aux)
+        model.eval()
+        torch.testing.assert_close(model.loss(output, batch)[0], normal)
+
+
 def check_selection_gradients():
     group = ConfigurationGroups(32)
     # Distinct proposals make sorting informative even when tied in score.
@@ -197,6 +225,7 @@ if __name__ == '__main__':
     torch.set_num_threads(1)
     torch.manual_seed(19)
     check_chords()
+    check_weighted_objective()
     check_parallel_sweeps()
     check_slide_heads()
     check_selection_gradients()

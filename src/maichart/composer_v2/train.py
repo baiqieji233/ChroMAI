@@ -46,6 +46,10 @@ def parser():
     result=argparse.ArgumentParser(description=__doc__)
     result.add_argument('--family',choices=CONTINUOUS_FAMILIES,default=FAMILY)
     result.add_argument('--levare-preferences', help='Reviewed candidate comparison file for Levare training')
+    result.add_argument('--levare-demonstrations', choices=('auto', 'off'), default='auto',
+                        help='Levare v2 微调时可关闭原谱构思示范。仍用真人谱面监督全曲计划和配置组。')
+    result.add_argument('--levare-auxiliary-scale', type=float, choices=(1., .5, .25),
+                        help='Levare v2 微调辅助任务比重。默认 1，保留主谱面交叉熵的原权重。')
     result.add_argument('--levare-preparation', choices=('auto', 'on', 'off'), default='auto',
                         help='Levare v2 局部压力与铺垫学习。自动在新训练启用，微调和续训继承。')
     result.add_argument('--levare-reprise', choices=('auto', 'on', 'motion', 'rhythm', 'full', 'paired', 'off'), default='auto',
@@ -416,6 +420,7 @@ def _validate(model,loader,device,precision,maximum):
     has_intent = getattr(model.config, 'intent_policy', 'off') != 'off'
     model.validation_phase_loss=None
     model.validation_time_loss=None
+    model.validation_component_loss=None
     model.validation_nonphase_time_loss=None
     model.validation_curve_loss=None
     model.validation_curve_mae=None
@@ -429,6 +434,7 @@ def _validate(model,loader,device,precision,maximum):
     phase_tokens=model.phase_targets.detach().cpu()
     time_tokens=model.time_tokens.detach().cpu()
     time_numerator=torch.zeros((),device=device);time_mass_sum=0.
+    component_numerator=torch.zeros((),device=device);component_mass_sum=0.
     model.eval();numerator=torch.zeros((),device=device);mass_sum=0.
     finite=torch.ones((),device=device,dtype=torch.bool)
     curve_numerator=torch.zeros((),device=device)
@@ -492,7 +498,7 @@ def _validate(model,loader,device,precision,maximum):
                 # not a validation path supplied with the answer chart's statistics.
                 known=torch.zeros_like(batch['condition'],dtype=torch.bool)
                 known[:,0]=True;batch={**batch,'condition_known':known}
-            _,mass,time_mass,_,_=_cpu_budget(batch,time_tokens)
+            _,mass,time_mass,component_mass,_=_cpu_budget(batch,time_tokens)
             phase_mass=_phase_budget(batch,phase_tokens)
             if not math.isfinite(mass) or mass<0:raise ValueError("Invalid validation token weight budget")
             queries=spatial.queries(batch,index) if spatial else None
@@ -601,6 +607,9 @@ def _validate(model,loader,device,precision,maximum):
                 curve_exposure+=exposure.sum((0,1))
             phase_numerator+=metrics["phase_loss"]*max(1.,phase_mass);phase_mass_sum+=phase_mass
             time_numerator+=metrics['time_loss']*max(1.,time_mass);time_mass_sum+=time_mass
+            if 'component_loss' in metrics:
+                component_numerator+=metrics['component_loss']*max(1.,component_mass)
+                component_mass_sum+=component_mass
     if not bool(finite):raise RuntimeError("Nonfinite validation loss")
     if mass_sum<=0:raise ValueError("Validation has no positive quality-weighted target tokens")
     result=float(numerator)/max(1.,mass_sum)
@@ -664,6 +673,7 @@ def _validate(model,loader,device,precision,maximum):
                 for field,(n,calls,errors) in zip(hand_plan.hand_memory.FIELDS,evidence.T.tolist())})
     model.validation_phase_loss=float(phase_numerator)/phase_mass_sum if phase_mass_sum else None
     model.validation_time_loss=float(time_numerator)/time_mass_sum if time_mass_sum else None
+    model.validation_component_loss=float(component_numerator)/component_mass_sum if component_mass_sum else None
     nonphase_mass=time_mass_sum-phase_mass_sum
     model.validation_nonphase_time_loss=(float(time_numerator-phase_numerator)/nonphase_mass
                                         if nonphase_mass>0 else None)
@@ -892,6 +902,12 @@ def _train(args):
     args.finetune_scope = resolve_finetune_scope(
         getattr(args, 'finetune_scope', 'auto'), parent_contract, resume=bool(args.resume),
         initialized=bool(args.init_checkpoint), intent_policy=args.intent_policy, previous_intent=previous_intent, family=family)
+    from maichart.levare.family import resolve_auxiliary_scale, resolve_demonstrations, demonstration_probability
+    args.levare_demonstrations = resolve_demonstrations(
+        getattr(args, 'levare_demonstrations', 'auto'), family, mode, args.finetune_scope, parent_contract)
+    args.levare_auxiliary_scale = resolve_auxiliary_scale(
+        getattr(args, 'levare_auxiliary_scale', None), family, mode, args.finetune_scope, parent_contract)
+    scaled_auxiliary = args.levare_auxiliary_scale != 1.
     phrase_training = args.finetune_scope in PHRASE_SCOPES
     from . import slide_route_learning
     args.slide_route_learning = slide_route_learning.resolve(getattr(args,'slide_route_learning','auto'), parent_contract,
@@ -1175,6 +1191,11 @@ def _train(args):
         options['landmark_actions'] = True
     from maichart.levare.family import group_options
     options.update(group_options(config))
+    weight_policy = None
+    if family == LEVARE_V2_FAMILY:
+        from maichart.levare.family import supervision_weight_policy
+        weight_policy = supervision_weight_policy(parent_contract, resume=bool(args.resume))
+        options['legacy_supervision'] = weight_policy is None
     if phrase_training:
         options.update(free_phrase_targets=True, validate_fixed_vocabulary=True, full_sources_only=True)
     train_options=dict(options)
@@ -1354,6 +1375,12 @@ def _train(args):
             from maichart.levare.groups import group_policy
             contract['levare'].update(architecture=3, group_policy=group_policy(config.to_dict()),
                                       group_horizon=group_horizon)
+            if weight_policy is not None:
+                contract['levare']['supervision_weights'] = weight_policy
+            if args.levare_demonstrations == 'off':
+                contract['levare']['demonstrations'] = 'off'
+            if scaled_auxiliary:
+                contract['levare']['auxiliary_scale'] = args.levare_auxiliary_scale
             if config.levare_local_norm:
                 contract['levare']['local_audio_normalization'] = 'layer_norm_v1'
             if any(music_options.values()):
@@ -1572,6 +1599,8 @@ def _train(args):
                            total_parameters=sum(parameter.numel() for parameter in model.parameters()))
     train_groups = False
     if family == LEVARE_V2_FAMILY:
+        model.levare_group.demonstrations = args.levare_demonstrations != 'off'
+        model.auxiliary_scale = args.levare_auxiliary_scale
         parameter_audit['levare_group_parameters'] = sum(p.numel() for p in model.levare_group.parameters()
                                                         if p.requires_grad)
         train_groups = parameter_audit['levare_group_parameters'] > 0
@@ -1675,6 +1704,9 @@ def _train(args):
             extra['levare_losses'] = {name: sums[i] / counts[i] for i, name in enumerate(levare_names) if counts[i]}
             if family == LEVARE_V2_FAMILY:
                 extra['levare_group_updates'] = int(model.levare_group.updates)
+                extra['levare_demo_probability'] = (demonstration_probability(model.levare_group.progress)
+                                                    if model.levare_group.demonstrations else 0.)
+                extra['levare_auxiliary_scale'] = model.auxiliary_scale
                 if phrasing:
                     extra['levare_phrasing_updates'] = int(model.levare_group.phrasing.updates)
                     if 'phrasing' in music_rates:
@@ -1692,6 +1724,14 @@ def _train(args):
                         extra['levare_preparation_lr'] = optimizer.param_groups[-1]['lr']
         return dict(**extra, token_weight_sum=running_mass, musical_relation_extra_mass=running_relation_mass,
                     musical_relation_extra_fraction=fraction)
+    def record_validation(score):
+        if family == LEVARE_V2_FAMILY and score is not None:
+            # selection_loss remains the historical best. Save the measured
+            # step too: the next periodic snapshot may be newer than this pass.
+            state['last_fixed_validation'] = dict(
+                optimizer_steps=state['optimizer_steps'], loss=score,
+                component_loss=model.validation_component_loss, time_loss=model.validation_time_loss,
+                phase_loss=model.validation_phase_loss)
     def flush_epoch():
         state["epoch_loss_sum"]=float(epoch_loss_gpu)
         state["epoch_weight_sum"]=epoch_mass
@@ -1785,10 +1825,11 @@ def _train(args):
     if has_intent:
         intent_running = torch.zeros(len(intent_policy.METRICS), device=device)
         intent_group = torch.zeros_like(intent_running)
-    running=torch.zeros(8+int(has_geometry),device=device);running_time_mass=0.;running_component_mass=0.;running_phase_mass=0.
+    extra_metrics = int(has_geometry) + int(scaled_auxiliary)
+    running=torch.zeros(8+extra_metrics,device=device);running_time_mass=0.;running_component_mass=0.;running_phase_mass=0.
     replay_keys=0
     gesture_pairs_seen=0
-    group_metrics=torch.zeros(7+int(has_geometry),device=device);group_finite=torch.ones((),device=device,dtype=torch.bool)
+    group_metrics=torch.zeros(7+extra_metrics,device=device);group_finite=torch.ones((),device=device,dtype=torch.bool)
     group_mass=0.;group_time_mass=0.;group_component_mass=0.;group_phase_mass=0.;group_relation_mass=0.;stop=False
     route_supervision = slide_route_learning.RouteSupervision(codec) if args.slide_route_learning != 'off' else None
     time_tokens=model.time_tokens.detach().cpu();phase_tokens=model.phase_targets.detach().cpu()
@@ -1867,11 +1908,16 @@ def _train(args):
                 counted = [present if name in metrics else absent for name in levare_names]
                 levare_pending.add_(torch.stack(observations + counted).view_as(levare_pending))
                 pending_human |= 'levare_preference_loss' in metrics and args.finetune_scope != 'levare_selection'
-            group_metrics[:7]+=torch.stack((metrics['token_loss']*mass,
+            # Undo model.loss's denominator floor for fractional microbatches.
+            # An old mid-epoch resume keeps the existing accumulator's contract.
+            token_denominator = max(1., mass) if weight_policy is not None else mass
+            group_metrics[:7]+=torch.stack((metrics['token_loss']*token_denominator,
                 metrics["time_loss"]*max(1.,time_mass),metrics["component_loss"]*max(1.,component_mass),metrics["phase_loss"]*max(1.,phase_mass),
                 metrics['curve_loss']*mass,loss.detach()*budget,metrics['future_configuration_loss']*mass))
             if has_geometry and 'slide_geometry_loss' in metrics:
                 group_metrics[7] += metrics['slide_geometry_loss'] * budget
+            if scaled_auxiliary:
+                group_metrics[-1] += metrics['full_strength_objective'] * budget
             if has_intent:
                 intent_group += torch.stack([metrics[k].detach() for k in intent_policy.METRICS]) * mass
             if has_hand and 'hand_plan_mass' in metrics:
@@ -1926,6 +1972,8 @@ def _train(args):
                         hand_running+=hand_group
                     if has_geometry:
                         running[8] += group_metrics[7]
+                    if scaled_auxiliary:
+                        running[-1] += group_metrics[-1]
                     if has_intent:
                         intent_running += intent_group
                     running_relation_mass+=group_relation_mass
@@ -1992,12 +2040,16 @@ def _train(args):
                     **(dict(hand_memory_loss=float(hand_running[2]/hand_running[3]) if hand_running[3]>0 else None,
                             hand_memory_weight=float(hand_running[3])) if hasattr(model,'hand_memory') else {}),
                     curve_loss=values[4]/max(1.,running_mass),objective_loss=values[5]/max(1.,running_mass+running_mechanics_mass),
+                    **({'full_strength_objective_loss':values[-1]/max(1.,running_mass+running_mechanics_mass)}
+                       if scaled_auxiliary else {}),
                     future_configuration_loss=values[6]/max(1.,running_mass),
                     **(dict(zip(intent_policy.METRICS, (intent_running / max(1.,running_mass)).tolist())) if has_intent else {}),
                     **({'slide_geometry_loss':values[8]/max(1.,running_mass)} if has_geometry else {}),
                     layout_replay_keys=replay_keys,layout_replay_changed=int(values[7]),
                     gesture_pairs_seen=gesture_pairs_seen,
                     token_count=seen_tokens,
+                    time_weight_sum=running_time_mass,component_weight_sum=running_component_mass,
+                    phase_weight_sum=running_phase_mass,
                     tokens_per_sec=seen_tokens/max(elapsed,1e-9),samples_per_sec=seen_samples/max(elapsed,1e-9),
                     input_padding_fraction=1.-input_tokens/max(input_slots,1),batch_layout=batch_layout,
                     time_loss=values[1]/max(1.,running_time_mass),component_loss=values[2]/max(1.,running_component_mass),phase_loss=values[3]/max(1.,running_phase_mass),
@@ -2025,6 +2077,7 @@ def _train(args):
                     emit('progress',stage='validation',epoch=epoch+1,total=len(validation_loader),
                          optimizer_steps=state['optimizer_steps'],scope='checkpoint',started_unix=time.time())
                     score=_validate_checkpoint(model,validation_loader,device,precision,args.validation_max_batches,pending=pending)
+                    record_validation(score)
                     hand_validation_step=state['optimizer_steps']
                     improved=state['best_loss'] is None or score<state['best_loss']
                     if improved:
@@ -2033,6 +2086,7 @@ def _train(args):
                     emit('progress',stage='checkpoint_validation',epoch=epoch+1,batch=batch_index+1,total=len(loader),
                          optimizer_steps=state['optimizer_steps'],validation_loss=score,
                          validation_time_loss=model.validation_time_loss,
+                         validation_component_loss=model.validation_component_loss,
                          validation_nonphase_time_loss=model.validation_nonphase_time_loss,
                          validation_phase_loss=model.validation_phase_loss,
                          validation_curve_loss=model.validation_curve_loss,
@@ -2064,6 +2118,7 @@ def _train(args):
                 emit('progress',stage='validation',epoch=epoch+1,total=len(validation_loader),
                      epoch_train_sec=epoch_train_sec,started_unix=time.time())
             validation_loss=_validate(model,validation_loader,device,precision,args.validation_max_batches)
+            record_validation(validation_loss)
             hand_validation_step=state['optimizer_steps'] if validation_loss is not None else None
             validation_sec = time.perf_counter() - validation_started if validation_loader is not None else 0.
             flush_epoch()
@@ -2078,6 +2133,7 @@ def _train(args):
                 epoch_processed_batches=len(loader)-cursor,epoch_total_batches=len(loader),
                 epoch_train_loss=state["last_loss"],validation_loss=validation_loss,
                 validation_time_loss=getattr(model,"validation_time_loss",None),
+                validation_component_loss=getattr(model,"validation_component_loss",None),
                 validation_nonphase_time_loss=getattr(model,"validation_nonphase_time_loss",None),
                 validation_phase_loss=getattr(model,"validation_phase_loss",None),
                 validation_curve_loss=getattr(model,'validation_curve_loss',None),

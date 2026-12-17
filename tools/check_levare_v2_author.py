@@ -106,6 +106,71 @@ def check_plans():
     assert all(actions[0, i-1] for i in (CHORD,SWEEP)) and actions[3, TURN-1]
     assert all(actions[5, i-1] for i in (CHORD,HOLD,SLIDE))
     assert result['levare_section_target'][0, 3:].min() > 0
+    from maichart.levare.data import _writer_supervision
+    from maichart.levare.model import _where_cost
+    from maichart.levare.selection import ActionSelector
+    times = audio['levare_music_seconds']
+    song.learning_role = 'full'
+    song.quality = {'weight': 1.6}
+    cached = teacher_plan(song, audio, landmark_actions=True, group_rows=facts(pts))
+    fixed = _writer_supervision(song, times, cached)
+    for name in ('levare_plan_weights', 'levare_action_evidence'):
+        torch.testing.assert_close(fixed[name], result[name])
+        torch.testing.assert_close(cached[name], result[name] * 1.6)
+    truth = torch.stack([actions, fixed['levare_action_evidence']])
+    observed = torch.stack([result['levare_action_observed'], fixed['levare_action_observed']])
+    logits = torch.zeros_like(truth, requires_grad=True)
+    occurrence = torch.zeros_like(logits, requires_grad=True)
+    ActionSelector.loss(logits, occurrence, truth, observed, torch.tensor([1., 1.6])).backward()
+    for x in (logits, occurrence):
+        assert x.grad[0].abs().sum() > 0
+        torch.testing.assert_close(x.grad[1], x.grad[0] * 1.6)
+    song.quality['regions'] = [dict(start_sec=0., end_sec=.125, label='problem', reason='layout')]
+    masked = _writer_supervision(song, times, cached)
+    assert not masked['levare_plan_domain'][:2].any()
+    assert not masked['levare_plan_weights'][cached['levare_plan_positions'] < 2].any()
+    assert not masked['levare_action_observed'][:2].any()
+    from maichart.levare.data import collate_evidence
+    from maichart.levare.sections import SectionIntent
+    for text in ('1 2 3 4', '1/3 2/4 3/5 4/6'):
+        sequence = [EventPoint(p.beat/2, p.note_text) for p in chart(text)]
+        subset = SimpleNamespace(points=sequence, quality={'regions':[
+            dict(start_sec=0., end_sec=1/16, label='problem', reason='layout')]},
+            clock=CLOCK, learning_role='full', audio=song.audio)
+        raw = teacher_plan(subset, audio, landmark_actions=True, group_rows=facts(sequence),
+                           protect_boundaries=True)
+        after = _writer_supervision(subset, times, raw)
+        assert SWEEP not in after['levare_plan_actions']
+        assert not after['levare_plan_domain'][0] and after['levare_section_observed'][0]
+        assembled = {}
+        collate_evidence([fixed, after], assembled)
+        assert assembled['levare_action_evidence_known'][0].all()
+        assert not assembled['levare_action_evidence_known'][1, 1, SWEEP-1]
+        assert assembled['levare_action_evidence_known'][1, 1, CHORD-1]
+        assembled.update(levare_music_mask=torch.ones(2, len(times), dtype=torch.bool),
+                         levare_music_section=torch.zeros(2, len(times), dtype=torch.long))
+        profile = torch.ones_like(assembled['levare_section_target'], requires_grad=True)
+        SectionIntent.loss(profile, assembled, torch.ones(2)).backward()
+        assert profile.grad[1, 0, 0] != 0 and profile.grad[1, 0, 3] == 0
+        logit = torch.zeros_like(assembled['levare_action_evidence'], requires_grad=True)
+        present = torch.zeros_like(logit, requires_grad=True)
+        ActionSelector.loss(logit, present, assembled['levare_action_evidence'],
+                            assembled['levare_action_observed'], torch.ones(2),
+                            assembled['levare_sweep_support'], assembled['levare_action_evidence_known']).backward()
+        assert present.grad[1, 1, SWEEP-1] == 0 and present.grad[1, 1, CHORD-1] != 0
+
+    positions = torch.tensor([[0, 0, 1, 0]])
+    known = torch.tensor([[True, True, True, False]])
+    labels = torch.tensor([[0, 1, 1, 0]])
+    origins = torch.randn(1, 2, 2, requires_grad=True)
+    repeated = origins[:, positions[0]]
+    score = _where_cost(repeated, positions, labels, known)
+    expected = -origins.log_softmax(1)[:, positions[0]].gather(2, labels[..., None]).squeeze(-1)
+    torch.testing.assert_close(score, expected * known)
+    torch.testing.assert_close(torch.autograd.grad(score.sum(), origins)[0],
+                               torch.autograd.grad((expected * known).sum(), origins)[0])
+    # A single demonstrated address costs zero, even with two simultaneous roles.
+    assert _where_cost(repeated[:, :2], positions[:, :2], labels[:, :2], known[:, :2]).eq(0).all()
     profile = torch.tensor([[[1.],[1.],[3.],[2.],[2.],[0.]]])
     ids = torch.tensor([[0,0,1,2,2,0]])
     change = next_section_change(profile, ids, torch.tensor([[1,1,1,1,1,0]], dtype=torch.bool))
@@ -179,6 +244,9 @@ def check_starts():
         approved[1] = False
         assert movement_starts(values, approved)[0, j] == -1
     assert (movement_starts(facts(chart('1 2 1')), [1]*3) != 1).all()
+    for first in ('1', '6'):
+        motions = facts(chart(first + ' 2 3 4'))
+        assert movement_starts(motions, [0,1,1,1])[1, STARTS.index('adjacent_run')] == -1
 
 
 def check_fractional_music():
@@ -257,6 +325,30 @@ def check_model(root, preparation=False, reprise=False, phrasing=False, motion=F
     model = build_model(config, codec)
     group = model.levare_group
     batch = collate_stream([data[0], data[1]])
+    if not (preparation or reprise):
+        # The owner must not learn that an excluded landmark is a negative
+        # through either the pointer normalizer or the change budget.
+        model.train()
+        allowed = batch['levare_plan_domain'].clone()
+        allowed[:, 2::3] = False
+        masked = dict(batch, levare_plan_domain=allowed,
+                      levare_plan_mask=batch['levare_plan_mask'] & allowed.gather(1, batch['levare_plan_positions']))
+        cache = model.encode_audio(masked)
+        cost = model(masked, audio_cache=cache)['levare_plan_loss']
+        grad, = torch.autograd.grad(cost, cache['levare_plan']['ops'])
+        assert grad[allowed].abs().sum() > 0 and not grad[~allowed].count_nonzero()
+        # Turning the two demonstrations off leaves group targets intact.
+        # Under matched draws it agrees with the fully annealed writer.
+        group.demonstrations = False
+        group.progress = 0.
+        torch.manual_seed(41)
+        without = model(batch)
+        group.demonstrations = True
+        group.progress = 1.
+        torch.manual_seed(41)
+        end = model(batch)
+        torch.testing.assert_close(without['logits'], end['logits'])
+        assert without['levare_group_loss'] > 0. and without['levare_plan_loss'] > 0.
     group.progress = 1.
     model.train()
     outputs = model(batch)

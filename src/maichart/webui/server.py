@@ -305,6 +305,8 @@ class WebUIHandler(BaseHTTPRequestHandler):
                                               "levare_v1_training": True,
                                               "levare_v1_generation": True,
                                               "levare_v2_training": True,
+                                              "levare_v2_demonstrations": True,
+                                              "levare_v2_auxiliary_scale": True,
                                               "levare_v2_preparation": True,
                                               "levare_v2_reprise": True,
                                               "levare_v2_motion_reprise": True,

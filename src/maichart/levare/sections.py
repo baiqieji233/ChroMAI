@@ -151,10 +151,15 @@ class SectionIntent(nn.Module):
         begin = batch['levare_music_mask'] & F.pad(batch['levare_music_section'][:, 1:] !=
                                                     batch['levare_music_section'][:, :-1], (1, 0), value=True)
         known = batch['levare_section_observed']
-        absolute = F.smooth_l1_loss(predicted.float(), target, reduction='none').mean(-1)
+        absolute = F.smooth_l1_loss(predicted.float(), target, reduction='none')
         mass = begin * known * weight[:, None]
         boundary = begin[:, 1:] & known[:, 1:] & known[:, :-1]
         difference = F.smooth_l1_loss(predicted[:, 1:].float() - predicted[:, :-1].float(),
-                                       target[:, 1:] - target[:, :-1], reduction='none').mean(-1)
+                                       target[:, 1:] - target[:, :-1], reduction='none')
+        fields = batch.get('levare_section_target_known')
+        if fields is not None:
+            absolute = absolute * fields
+            difference = difference * (fields[:, 1:] & fields[:, :-1])
         relative = boundary * weight[:, None]
-        return (absolute * mass).sum()/mass.sum().clamp_min(1.) + (difference * relative).sum()/relative.sum().clamp_min(1.)
+        return ((absolute.mean(-1) * mass).sum()/mass.sum().clamp_min(1.)
+                + (difference.mean(-1) * relative).sum()/relative.sum().clamp_min(1.))

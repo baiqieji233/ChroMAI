@@ -109,6 +109,8 @@ def check(root):
     assert inspected['config']['intensity_policy'] == 'rate_curve_enhanced_v1'
     assert inspected['training_contract']['slide_route_learning'] == 'route_mix_v1'
     assert inspected['training_contract']['levare']['group_policy'] == 'configuration_groups_v3'
+    assert inspected['training_contract']['levare']['supervision_weights'] == 'single_chart_weight_v1'
+    assert 'demonstrations' not in inspected['training_contract']['levare']
     assert inspected['config']['levare_author_context'] is True
     assert not inspected['config'].get('levare_preparation')
     assert not inspected['config'].get('levare_local_norm', False)
@@ -164,6 +166,10 @@ def check(root):
     assert inspect_payload(fresh_export)['generation_capabilities']['levare_preparation']
     checks = [r for r in run.progress if r.get('validation_pressure_mae') is not None]
     assert checks
+    assert all(row['validation_component_loss'] > 0. for row in checks)
+    latest = fresh_export['training_state']['last_fixed_validation']
+    assert latest['optimizer_steps'] == 1 and latest['component_loss'] == checks[-1]['validation_component_loss']
+    assert any(row.get('levare_demo_probability') == .5 for row in run.progress)
     for row in checks:
         assert row['validation_pressure_prior_mae'] is not None
         if row['validation_pressure_direction'] is not None:
@@ -317,6 +323,44 @@ def check(root):
     assert (fresh / last.name).read_bytes() == (fresh / best.name).read_bytes()
     assert not (fresh / last.name).samefile(fresh / best.name)
     checked = ('--validation-manifest', str(root / 'holdout.json'), '--validation-max-batches', '1')
+    from maichart.composer_v2.evaluate import main as evaluate
+    grading = ['teacher-forced', '--checkpoint', str(fresh / inference.name),
+               '--manifest', str(root / 'holdout.json'), '--cache-dir', str(root / 'cache'),
+               '--timing-rollouts', '0', '--cpu-threads', '1', '--max-batches', '1']
+    ordinary = evaluate([*grading, '--output', str(root / 'ordinary.json')])
+    paired = evaluate([*grading, '--levare-finetune-probe', '--output', str(root / 'paired.json')])
+    assert ordinary['metrics'] == paired['metrics']
+    probe = paired['levare_finetune_probe']
+    assert probe['windows'] == probe['recordings'] == 1
+    assert probe['metrics']['layout']['mass'] > 0 and probe['metrics']['pad']['mass'] > 0
+    assert 0. <= probe['metrics']['layout']['top1'] <= 1.
+    assert 0. < probe['metrics']['pad']['mean_top_probability'] <= 1.
+    assert abs(probe['metrics']['time']['benefit']) < 1.e-7
+    # A new job controls both demonstrations without dropping their losses.
+    # A resume inherits the chosen policy even when the switch is omitted.
+    opted_out = root / 'no_demos'
+    run(v2, opted_out, *checked, '--init-checkpoint', str(fresh / inference.name),
+        '--levare-demonstrations', 'off', '--levare-auxiliary-scale', '.25', '--max-steps', '1')
+    no_demo = read(opted_out / last.name)
+    assert no_demo['training_contract']['levare']['demonstrations'] == 'off'
+    assert no_demo['supervision_audit']['levare_demo_probability'] == 0.
+    assert no_demo['training_contract']['levare']['auxiliary_scale'] == .25
+    point = next(r for r in run.progress if r.get('full_strength_objective_loss') is not None)
+    assert abs(point['objective_loss'] - (.75 * point['loss'] + .25 * point['full_strength_objective_loss'])) < 1.e-5
+    assert no_demo['supervision_audit']['levare_losses']['levare_group_loss'] > 0.
+    run(v2, root/'resume_no_demos', *checked, '--resume', str(opted_out / last.name), '--max-steps', '2')
+    assert read(root/'resume_no_demos'/last.name)['training_contract']['levare']['demonstrations'] == 'off'
+    assert read(root/'resume_no_demos'/last.name)['training_contract']['levare']['auxiliary_scale'] == .25
+    # Old jobs had neither field. Never switch them to a new objective on resume.
+    previous_contract = read(fresh / last.name)
+    previous_contract['training_contract']['levare'].pop('supervision_weights')
+    previous_contract['args'].pop('levare_demonstrations', None)
+    previous_contract['args'].pop('levare_auxiliary_scale', None)
+    original = root / 'before_weights' / last.name
+    original.parent.mkdir()
+    save(original, previous_contract)
+    run(v2, root/'resume_before_weights', *checked, '--resume', str(original), '--max-steps', '2')
+    assert 'supervision_weights' not in read(root/'resume_before_weights'/last.name)['training_contract']['levare']
     mid = root / 'first_save.pt'
     def capture_first(path, payload):
         save(path, payload)

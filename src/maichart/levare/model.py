@@ -7,11 +7,11 @@ from torch.nn import functional as F
 
 from maichart.composer_v2.hand_timeline import HOLD_PAD, N_HOLD, WAIT, TRACE
 from maichart.composer_v2.model import ComposerV2, positions
-from .data import ACTION_ROLES, LIFT, MUSIC_DIM, RELATION_DIM, MAX_CHANGES, audio_evidence
+from .data import ACTION_ROLES, LIFT, SWEEP, MOVEMENT, ESTABLISH, MUSIC_DIM, RELATION_DIM, MAX_CHANGES, audio_evidence
 from .training_gru import TrainingGRU
 from .selection import ActionSelector, choose_actions
 from .sections import anchor_profile, edited_section_density, section_edges, section_event_density
-from .family import PHRASE_SELECTOR, PHRASE_WRITER, LEVARE_V2_FAMILY
+from .family import PHRASE_SELECTOR, PHRASE_WRITER, LEVARE_V2_FAMILY, demonstration_probability
 from .phrase_codes import CODE_COUNT, PhraseCodes, nucleus
 
 
@@ -28,9 +28,23 @@ def _nearest(beats, mask, query):
                        (query - grid.gather(1, right)).abs(), left, right)
 
 
+def _where_cost(evidence, positions, actions, observed):
+    """A shared acoustic logit gets one place in the time distribution.
+
+    The teacher sorts rows by (landmark, subject). Parallel actions at a
+    landmark each have their own positive but share the same denominator.
+    """
+    unique = observed.clone()
+    unique[:, 1:] &= (positions[:, 1:] != positions[:, :-1]) | ~observed[:, :-1]
+    normalizer = evidence.masked_fill(~unique[..., None], -1.e4).logsumexp(1, keepdim=True)
+    return (normalizer - evidence).gather(2, actions[..., None]).squeeze(-1).masked_fill(~observed, 0.)
+
+
 class Levare(ComposerV2):
     def __init__(self, config, codec):
         super().__init__(config, codec)
+        # Training policy only. Never part of inference weights or architecture.
+        self.auxiliary_scale = 1.
         for layer in self.decoder:
             layer.implicit_causal = config.levare_preparation
             layer.local_attention.efficient_fp32_bias = True
@@ -288,7 +302,8 @@ class Levare(ComposerV2):
             known = batch['levare_plan_mask']
             probability = .5
             if hasattr(self, 'levare_group'):
-                probability *= max(0., 1. - self.levare_group.progress / .6)
+                probability = (demonstration_probability(self.levare_group.progress)
+                               if self.levare_group.demonstrations else 0.)
             editing = batch.get('levare_edit_example', ())
             if self.config.levare_author_context and editing and editing[0]:
                 # The infill exercise shares this plan. Do not hint at the
@@ -370,7 +385,12 @@ class Levare(ComposerV2):
             execution = profile.detach()
             if self.training and 'levare_section_target' in batch and 'levare_plan_actions' in batch:
                 demonstrated = guide & batch['levare_section_observed']
-                execution = torch.where(demonstrated[..., None], batch['levare_section_target'], execution)
+                if 'levare_plan_domain' in batch:
+                    demonstrated = demonstrated & batch['levare_plan_domain']
+                fields = demonstrated[..., None]
+                if 'levare_section_target_known' in batch:
+                    fields = fields & batch['levare_section_target_known']
+                execution = torch.where(fields, batch['levare_section_target'], execution)
                 if 'section_density' in batch:
                     execution = anchor_profile(execution, batch['section_density'])
             typical = (execution * mask[..., None]).sum(1, keepdim=True) / mask.sum(1)[:, None, None].clamp_min(1)
@@ -1067,7 +1087,8 @@ class Levare(ComposerV2):
         if self.config.levare_action_selection and 'levare_action_evidence' in batch:
             result['levare_selection_loss'] = self.levare_selector.loss(
                 plan['action_lift'], plan['action_occurrence'], batch['levare_action_evidence'],
-                batch['levare_action_observed'] & plan['mask'], weights, batch.get('levare_sweep_support'))
+                batch['levare_action_observed'] & plan['mask'], weights, batch.get('levare_sweep_support'),
+                batch.get('levare_action_evidence_known'))
             result['levare_selection_loss'] += self.levare_selector.sections.loss(
                 plan.get('section_prediction', plan['section_profile']), batch, weights)
             durations = batch['levare_sustain_logtime']
@@ -1093,29 +1114,44 @@ class Levare(ComposerV2):
             hi = times.masked_fill(~target, -float('inf')).amax(1, keepdim=True)
             stamps = batch['levare_plan_seconds']
             reliable = reliable * (owner[:, None] | ((stamps >= lo) & (stamps <= hi)))
-            probs = plan['ops'][rows, idx, subject]
+            ops, code_scores = plan['ops'], plan['code_scores']
+            if 'levare_action_evidence_known' in batch:
+                # A confirmed chord at an ambiguous sweep opening is still
+                # positive, but cannot stand in as a negative for the sweep.
+                missing = ~batch['levare_action_evidence_known'][..., SWEEP-1]
+                ops, code_scores = ops.clone(), code_scores.clone()
+                ops[..., MOVEMENT, ESTABLISH+1].masked_fill_(missing, -1.e4)
+                code_scores[..., SWEEP].masked_fill_(missing, -1.e4)
+            probs = ops[rows, idx, subject]
             costs = F.cross_entropy(probs.flatten(0, 1).float(), (1 + batch['levare_plan_ops']).flatten(),
                                     reduction='none').reshape_as(idx)
             # Several musical decisions can be valid for one object in a song.
             # Supervise a distribution over all observed changes rather than
             # training every other attack as a known negative.
-            salience = plan['ops'][..., 1:].float().logsumexp(-1) - plan['ops'][..., 0]
-            log_pointer = salience.masked_fill(~plan['mask'][..., None], -1.e4).log_softmax(1)
+            salience = ops[..., 1:].float().logsumexp(-1) - ops[..., 0]
+            domain = plan['mask']
+            if 'levare_plan_domain' in batch:
+                domain = domain & batch['levare_plan_domain']
+            log_pointer = salience.masked_fill(~domain[..., None], -1.e4).log_softmax(1)
             position_cost = -log_pointer[rows, idx, subject]
             action = batch['levare_plan_actions']
-            grounded = F.cross_entropy(_gather(plan['code_scores'], idx).transpose(1, 2).float(), action,
+            grounded = F.cross_entropy(_gather(code_scores, idx).transpose(1, 2).float(), action,
                                        reduction='none')
             if self.config.levare_action_grounding:
                 # Compete across subjects at the same time, and across known
                 # landmarks for the same action. A constant per-song bias
                 # cannot distinguish two different demonstrated passages.
-                logits = _gather(plan['ops'].float(), idx)
+                logits = _gather(ops.float(), idx)
                 odds = (logits[..., 1:] - logits[..., :1]).flatten(2)
                 joint = F.cross_entropy(odds.transpose(1, 2), 3 * subject + batch['levare_plan_ops'],
                                         reduction='none')
                 observed = batch['levare_plan_mask']
-                evidence = _gather(plan['code_scores'], idx).float().masked_fill(~observed[..., None], -1.e4)
-                where = -evidence.log_softmax(1).gather(2, action[..., None]).squeeze(-1)
+                evidence = _gather(code_scores, idx).float()
+                if 'levare_plan_domain' in batch:
+                    where = _where_cost(evidence, idx, action, observed)
+                else:
+                    evidence = evidence.masked_fill(~observed[..., None], -1.e4)
+                    where = -evidence.log_softmax(1).gather(2, action[..., None]).squeeze(-1)
                 grounded = grounded + joint + .5 * where
             # Read only the demonstration's embedding, with no continuous
             # audio state available to answer in place of the code.
@@ -1123,10 +1159,13 @@ class Levare(ComposerV2):
                                     reduction='none').mean(-1)
             # A small change budget counteracts proposals at every audio frame.
             # Unlabelled positions are not labelled "wrong" or "stop".
-            density = (1. - plan['ops'].float().softmax(-1)[..., 0]).mean(-1)
-            budget = ((density * plan['mask']).sum(1) / plan['mask'].sum(1).clamp_min(1) -
-                      batch['levare_plan_mask'].sum(1) / (4 * plan['mask'].sum(1).clamp_min(1))).relu()
+            density = (1. - ops.float().softmax(-1)[..., 0]).mean(-1)
+            count = domain.sum(1).clamp_min(1)
+            budget = ((density * domain).sum(1) / count -
+                      batch['levare_plan_mask'].sum(1) / (4 * count)).relu()
             supervised = owner * (reliable.sum(1) > 0)
+            if 'levare_plan_domain' in batch:
+                supervised = supervised * weights
             result['levare_plan_loss'] = (reliable * (costs + grounded + desc + .25 * position_cost)).sum() / reliable.sum().clamp_min(1.)
             result['levare_plan_loss'] += (budget * supervised).sum() / supervised.sum().clamp_min(1)
         return result
@@ -1144,7 +1183,11 @@ class Levare(ComposerV2):
                                      levare_free_phrase_gain=output['levare_free_phrase_gain'].detach(),
                                      levare_free_phrase_mass=output['levare_free_phrase_mass'].detach(),
                                      levare_free_phrase_observed=output['levare_free_phrase_observed'].detach())
-        total, metrics = super().loss(output, batch)
+        scaled = self.training and self.auxiliary_scale != 1.
+        if scaled:
+            total, metrics, token_term = super().loss(output, batch, return_token_term=True)
+        else:
+            total, metrics = super().loss(output, batch)
         if 'levare_group_loss' in output:
             total = total + output['levare_group_loss']
             for name in ('levare_group_mass', 'levare_group_loss', 'levare_recognition_loss',
@@ -1164,6 +1207,11 @@ class Levare(ComposerV2):
             if name in output:
                 total = total + strength * output[name]
                 metrics[name] = output[name].detach()
+        if scaled:
+            # metrics['token_loss'] is detached. Reusing it here would
+            # accidentally shrink the very gradient we want to preserve.
+            metrics['full_strength_objective'] = total.detach()
+            total = token_term + self.auxiliary_scale * (total - token_term)
         metrics['loss'] = total.detach()
         return total, metrics
 

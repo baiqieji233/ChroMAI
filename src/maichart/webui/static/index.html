@@ -467,6 +467,21 @@
     <label class="field">写法学习权重<input id="v2TrainFutureConfigurationWeight" type="number" value="0.05" min="0" max="1" step="any" required><small>默认 0.05，控制真实谱面对写法预测的监督强度。生成时使用模型从音乐预测的结果。</small></label>
     <label class="field">盘面走势学习（实验）<select id="v2TrainSpatialPolicy"><option value="auto" selected>自动（沿用检查点，新模型关闭）</option><option value="off">关闭</option><option value="slide_geometry_v1">仅学习 Slide 轨迹</option><option value="disk_geometry_v1">Slide 轨迹与前文走势</option></select><small>从已有模型试用时请选择微调和新输出目录。前文走势帮助模型根据刚写出的配置选择下一处外键。</small></label>
     <label class="field">星轨写法监督<select id="v2TrainSlideRouteLearning"><option value="auto" selected>自动（默认关闭，续训继承）</option><option value="route_mix_v1">学习星轨种类与远近</option><option value="off">关闭</option></select><small>按原谱学习直线、圆弧和其他星轨的选择，以及简单星实际划多远。</small></label><label class="field" id="composerV2TrainIntentField">编排构思学习（实验）<select id="v2TrainIntentPolicy"><option value="auto" selected>自动（新训练关闭，沿用检查点）</option><option value="off">关闭</option><option value="phrase_intent_v1">启用编排构思学习</option></select><small id="v2TrainIntentHelp">用真人谱面学习乐句走向，生成时据整首音乐和目标难度选构思。从已有模型启用时请选择微调和新输出目录。</small></label>
+    <label class="field" id="levareDemonstrationsField" hidden>原谱构思示范
+      <select id="v2TrainLevareDemonstrations">
+        <option value="auto" selected>自动（本次微调从 50% 逐渐降至 0）</option>
+        <option value="off">关闭（从第一步自行构思）</option>
+      </select>
+      <small>关闭后，模型自己决定全曲计划和当前配置。仍用原谱前文写下一组，也照常学习原谱中的构思和动作。续训沿用原设置。</small>
+    </label>
+    <label class="field" id="levareAuxiliaryScaleField" hidden>辅助任务比重（实验）
+      <select id="v2TrainLevareAuxiliaryScale">
+        <option value="1" selected>1 倍（原比重）</option>
+        <option value="0.5">0.5 倍</option>
+        <option value="0.25">0.25 倍</option>
+      </select>
+      <small>保留时间和配置预测的原权重，统一调整曲线、构思、手顺、改稿等额外练习。降低后总目标会自然变小，请用固定片段的配置和时间 loss 对比效果。</small>
+    </label>
     <label class="field" id="levarePreparationField" hidden>局部压力与铺垫学习
       <select id="v2TrainLevarePreparation">
         <option value="auto" selected>自动（新训练开启，已有模型沿用检查点）</option>

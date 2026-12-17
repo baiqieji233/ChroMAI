@@ -6,6 +6,7 @@ from torch.nn import functional as F
 from .group_data import (WIDTH, HISTORY, LANDING_WIDTH, INDEX, SHAPE, DYNAMICS, RELATIONS, INTERACTIONS,
                          PARALLEL_INDEX, PARALLEL_WIDTH, PARALLEL_RELATIONS, PARALLEL_MOTION, STARTS)
 from .phrase_codes import nucleus
+from .family import demonstration_probability
 from .author_context import WIDTH as AUTHOR_WIDTH, PATTERNS, STROKES, LIVE, COUNTS
 from .sections import PROFILE
 from maichart.composer_v2.motion_writing import PATHS, SHAPES as ROUTE_SYMBOLS
@@ -145,6 +146,7 @@ class ConfigurationGroups(nn.Module):
         super().__init__()
         self.register_buffer('updates', torch.zeros((), dtype=torch.long))
         self.progress = 0.
+        self.demonstrations = True
         self.parallel_sweeps = parallel_sweeps
         self.author_context = author_context
         if reprise:
@@ -1025,12 +1027,15 @@ class ConfigurationGroups(nn.Module):
         causal = chosen
         if learn and chosen.size(1) > 1:
             reference, metrics = self._learn(batch, outputs, chosen, arrived, adjustment)
-            probability = .5 * max(0., 1. - self.progress / .6)
+            probability = demonstration_probability(self.progress)
             if self.training and probability > 0:
+                # Draw in both arms of the ablation to keep subsequent dropout
+                # aligned. The teacher still supervises the proposal losses.
                 guide = torch.rand_like(reference[..., 0]) < probability
-                guide &= batch['levare_group_weight'][:, :-1] > 0
-                guided = torch.where(guide[..., None], reference, chosen[:, :-1])
-                chosen = torch.cat((guided, chosen[:, -1:]), dim=1)
+                if self.demonstrations:
+                    guide &= batch['levare_group_weight'][:, :-1] > 0
+                    guided = torch.where(guide[..., None], reference, chosen[:, :-1])
+                    chosen = torch.cat((guided, chosen[:, -1:]), dim=1)
         if 'levare_group_override' in batch:
             chosen = batch['levare_group_override'].expand_as(chosen)
             early = chosen

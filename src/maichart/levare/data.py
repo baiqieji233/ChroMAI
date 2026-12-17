@@ -213,6 +213,33 @@ def _quality_curve(song, seconds):
     return values * float(quality.get('weight', 1.))
 
 
+def _writer_supervision(song, seconds, cached):
+    """Split chart importance from observation reliability at the cache boundary.
+
+    The shared teacher cache already includes the chart multiplier. The writer
+    should see the same demonstration for two copies of the same chart. Losses
+    apply sample_weight once, after the region and action reliability scores.
+    Leave the raw arrays untouched for v1 and exact resumes.
+    """
+    factor = float((song.quality or {}).get('weight', 1.))
+    domain = torch.from_numpy(_quality_curve(song, seconds.numpy()) > 0)
+    if song.learning_role == 'mechanics':
+        domain.zero_()
+    # A change can fall on the wrong side of a region boundary when projected
+    # to the nearest acoustic landmark. Do not turn that address into a target.
+    valid = cached['levare_plan_mask'] & domain[cached['levare_plan_positions']]
+    result = dict(cached, levare_plan_domain=domain, levare_plan_mask=valid)
+    scale = factor if factor > 0 else 1.
+    result['levare_plan_weights'] = cached['levare_plan_weights'] * valid / scale
+    if 'levare_action_evidence' in cached:
+        result['levare_action_evidence'] = cached['levare_action_evidence'] * domain[:, None] / scale
+        result['levare_action_observed'] = cached['levare_action_observed'] & domain
+        # Section observations already integrate approved exposure. A masked
+        # first landmark must not suppress a whole section's valid targets.
+        result['levare_sustain_logtime'] = cached['levare_sustain_logtime'].masked_fill(~domain[:, None], -1.)
+    return result
+
+
 def _writer_pair(item, song, codec, begin, end, rotation):
     """A witnessed decision for a same-prefix comparison of two intentions."""
     if song.learning_role == 'mechanics' or begin >= end:
@@ -262,7 +289,7 @@ def _writer_pair(item, song, codec, begin, end, rotation):
     return choices[(rotation // 2) % len(choices)] if choices else None
 
 
-def teacher_plan(song, evidence, *, landmark_actions=False, group_rows=None):
+def teacher_plan(song, evidence, *, landmark_actions=False, group_rows=None, protect_boundaries=False):
     """Sparse physical/contact transitions as weak, explicitly weighted demonstrations."""
     fields = {
         'levare_plan_positions': torch.empty(0, dtype=torch.long),
@@ -313,6 +340,8 @@ def teacher_plan(song, evidence, *, landmark_actions=False, group_rows=None):
                   & np.roll(approved > 0, 1))
     neighbours[0] = False
     sweeping = neighbours & np.roll(neighbours, 1) & (steps == np.roll(steps, 1))
+    opening = sweeping & ~np.roll(sweeping, 1)
+    unknown = np.zeros(len(seconds), dtype=bool)
     sweep_weight = np.ones(len(seconds), dtype=np.float32)
     alternate = np.zeros(len(seconds), dtype=bool)
     if group_rows is not None:
@@ -328,6 +357,12 @@ def teacher_plan(song, evidence, *, landmark_actions=False, group_rows=None):
         paired = parallel.any(1) & approved3
         turning = group_rows[:, movement_fields['paired_turn']].astype(bool) & approved3
         sweeping |= paired
+        opening = sweeping & ~np.roll(sweeping, 1)
+        if protect_boundaries:
+            # Three approved hits witness a run. Distinguishing its first
+            # contact from a continuation also requires the preceding hit.
+            unknown[3:] = opening[3:] & (approved[:-3] <= 0.)
+            opening &= ~unknown
         valid[paired, 9] = observed[paired, 9] = 1.
         valid[turning, 10] = observed[turning, 10] = 1.
         stroke = group_rows[:, -len(STROKES):].astype(np.float32)
@@ -341,7 +376,7 @@ def teacher_plan(song, evidence, *, landmark_actions=False, group_rows=None):
         alternate[:-1] |= confirmed[1:]  # first ABA inside a confirmed ABAB
         observed[alternate, 10] = 0.
         if landmark_actions:
-            onset = np.flatnonzero(sweeping & ~np.roll(sweeping, 1))
+            onset = np.flatnonzero(opening)
             # A staircase with two plausible readings is a weak example for
             # occurrence, not a required SWEEP demonstration. A slow sequence
             # still teaches the original chord positions at full strength.
@@ -365,7 +400,15 @@ def teacher_plan(song, evidence, *, landmark_actions=False, group_rows=None):
         linked = np.diff(seconds, prepend=seconds[0]) <= LINK_SECONDS
         turn = observed[:, 10].astype(bool) & valid[:, 10].astype(bool) & linked & np.roll(linked, 1)
         sweep_start = np.zeros(len(seconds), dtype=np.float32)
-        sweep_start[:-2] = (sweeping & ~np.roll(sweeping, 1))[2:] * sweep_weight[2:]
+        sweep_start[:-2] = opening[2:] * sweep_weight[2:]
+        if unknown.any():
+            uncertain = np.flatnonzero(unknown) - 2
+            missing = np.zeros(len(candidates), dtype=bool)
+            missing[nearest_candidates[uncertain]] = True
+            # Another verified opening can map to this same acoustic point.
+            missing[nearest_candidates[np.flatnonzero(opening)-2]] = False
+            fields['unknown_sweep'] = torch.from_numpy(missing)
+            fields['unknown_section_sweep'] = torch.from_numpy(np.isin(ids, sections_at(seconds[uncertain])))
         events = np.column_stack((np.ones(len(seconds)), np.maximum(observed[:, 1], observed[:, 2]),
                                   observed[:, 5], sweep_start, turn))
         np.add.at(counts, sections_at(seconds), events * (approved > 0)[:, None])
@@ -384,7 +427,7 @@ def teacher_plan(song, evidence, *, landmark_actions=False, group_rows=None):
         if np.any(relation[:4]):
             propose(second, INDEPENDENCE, ESTABLISH, relation, approved[index] * .7)
         linked = index >= 2 and np.max(np.diff(seconds[index - 2:index + 1])) <= LINK_SECONDS
-        if sweeping[index] and not sweeping[index - 1]:
+        if opening[index]:
             propose(seconds[index - 2], MOVEMENT, ESTABLISH, relation,
                     min(approved[index - 2:index + 1]) * .5 * sweep_weight[index])
         if linked and row[10] and valid[index, 10]:
@@ -448,6 +491,7 @@ class LevareDataset(StreamDataset):
     """Keep Composer v2 literal events and cache formats with Levare evidence."""
     levare_stream = True
     preparation = False
+    legacy_supervision = True
 
     @property
     def evidence_version(self):
@@ -745,18 +789,25 @@ class LevareDataset(StreamDataset):
             identity = (self.evidence_version, song.chart_sha256, song.difficulty, song.audio.identity,
                         song.quality, song.learning_role) if song.chart_sha256 else None
             authored = getattr(self, 'author_context', False)
+            protect = authored and not self.legacy_supervision and bool((song.quality or {}).get('regions'))
             if authored and identity is not None:
                 identity += (self.group_schema, tuple(song.clock.beats), tuple(song.clock.bpms),
                              float(song.clock.seconds[0]))
+                if protect:
+                    identity += ('masked_sweep_onsets_v1',)
             def build():
                 plan = teacher_plan(song, output, landmark_actions=self.landmark_actions,
-                                    group_rows=self._facts(song) if authored else None)
+                                    group_rows=self._facts(song) if authored else None, protect_boundaries=protect)
                 return {k: v.numpy() for k, v in plan.items()}
             def valid(data):
                 idx = data['levare_plan_positions']
                 if self.landmark_actions:
                     n = len(output['levare_music'])
                     dense = data['levare_action_evidence']
+                    if 'unknown_sweep' in data or 'unknown_section_sweep' in data:
+                        if not all(data[k].shape == (n,) and data[k].dtype == np.bool_
+                                   for k in ('unknown_sweep', 'unknown_section_sweep')):
+                            return False
                     if (dense.shape != (n, len(ACTION_ROLES)) or not np.isfinite(dense).all() or (dense < 0).any()
                             or (authored and (data['levare_sweep_support'].shape != (n,)
                                 or not np.isfinite(data['levare_sweep_support']).all()))
@@ -775,7 +826,10 @@ class LevareDataset(StreamDataset):
             if authored:
                 version = AUTHOR_SELECTION_VERSION
             values = read_or_build(self.cache_dir, version, identity, build, valid, compress=authored)
-            self._teacher_cache[song_index] = {k: torch.from_numpy(v) for k, v in values.items()}
+            tensors = {k: torch.from_numpy(v) for k, v in values.items()}
+            if not self.legacy_supervision:
+                tensors = _writer_supervision(song, output['levare_music_seconds'], tensors)
+            self._teacher_cache[song_index] = tensors
         self._teacher_cache.move_to_end(song_index)
         if len(self._teacher_cache) > 32:
             self._teacher_cache.popitem(last=False)
@@ -824,6 +878,16 @@ def collate_evidence(items, output):
     for key in items[0]:
         if key.startswith('levare_') and torch.is_tensor(items[0][key]):
             output[key] = pad_sequence([item[key] for item in items], batch_first=True)
+    if any('unknown_sweep' in item for item in items):
+        # Keep coexisting chord, sustain and density supervision. Only the
+        # uncertain sweep channel is missing, never a negative example.
+        for key, target, column in (('unknown_sweep', 'levare_action_evidence', SWEEP-1),
+                                    ('unknown_section_sweep', 'levare_section_target', PROFILE.index('sweep_starts'))):
+            known = torch.ones_like(output[target], dtype=torch.bool)
+            for row, item in enumerate(items):
+                if key in item:
+                    known[row, :len(item[key]), column] = ~item[key]
+            output[target + '_known'] = known
     if 'levare_plan_owner' in items[0]:
         output['levare_plan_owner'] = torch.tensor([item['levare_plan_owner'] for item in items], dtype=torch.bool)
     preferences = [dict(row=index, **item['levare_preference']) for index, item in enumerate(items)
