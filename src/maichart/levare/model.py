@@ -298,7 +298,7 @@ class Levare(ComposerV2):
         active = importance > .5
         # Demonstrate what an action means to the actual AR writer. Other
         # rows in training and all ordinary evaluation use the predicted plan.
-        if self.training and 'levare_plan_actions' in batch:
+        if self.training and self.auxiliary_scale != 0. and 'levare_plan_actions' in batch:
             known = batch['levare_plan_mask']
             probability = .5
             if hasattr(self, 'levare_group'):
@@ -383,7 +383,7 @@ class Levare(ComposerV2):
             # execution loss learns how to read it; it cannot quietly change
             # its meaning to make the next-token exercise easier.
             execution = profile.detach()
-            if self.training and 'levare_section_target' in batch and 'levare_plan_actions' in batch:
+            if self.training and self.auxiliary_scale != 0. and 'levare_section_target' in batch and 'levare_plan_actions' in batch:
                 demonstrated = guide & batch['levare_section_observed']
                 if 'levare_plan_domain' in batch:
                     demonstrated = demonstrated & batch['levare_plan_domain']
@@ -1035,6 +1035,13 @@ class Levare(ComposerV2):
                     **({'curve_rates': cache['curve_rates']} if 'curve_rates' in cache else {}))
 
     def forward(self, batch, *, audio_cache=None):
+        if self.training and self.auxiliary_scale == 0.:
+            # Normal causal inference features, with the ordinary training
+            # dropout. No teacher, scoring, auxiliary decode or edit exercise.
+            cache = self.encode_audio(batch) if audio_cache is None else audio_cache
+            # group_signal() computes the predicted groups on demand without
+            # calling the future-aware demonstration or any of the losses.
+            return {'logits': self.decode(batch, cache, incremental=False)}
         if self.levare_phrase_scope is not None:
             return self._phrase_training(batch, audio_cache)
         cache = self.encode_audio(batch) if audio_cache is None else audio_cache
@@ -1171,6 +1178,8 @@ class Levare(ComposerV2):
         return result
 
     def loss(self, output, batch):
+        if self.training and self.auxiliary_scale == 0.:
+            return super().loss(output, batch, token_only=True)
         if self.levare_phrase_scope is not None:
             key = ('levare_free_writer_loss' if self.levare_phrase_scope == PHRASE_WRITER
                    else 'levare_free_selector_loss')

@@ -304,6 +304,8 @@ class ComposerV2Dataset(Dataset):
         del prepared_charts, manifest_bytes, payload, entries, quality_data
         if not self.songs:
             if full_sources_only and self.audit.get('mechanics_validation_excluded'):
+                if getattr(self, 'token_only', False):
+                    raise ValueError('辅助任务比重为 0 时跳过仅学动作的谱面，请至少保留一张通过筛选的完整学习谱面')
                 raise ValueError('验证集需要有通过筛选的完整学习谱面，仅学动作的谱面不用于选择 best')
             if 'difficulty_selection' in self.audit:
                 raise ValueError('当前难度筛选条件下没有可用谱面。'

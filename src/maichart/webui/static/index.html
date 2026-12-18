@@ -479,8 +479,9 @@
         <option value="1" selected>1 倍（原比重）</option>
         <option value="0.5">0.5 倍</option>
         <option value="0.25">0.25 倍</option>
+        <option value="0">0 倍（仅主任务）</option>
       </select>
-      <small>保留时间和配置预测的原权重，统一调整曲线、构思、手顺、改稿等额外练习。降低后总目标会自然变小，请用固定片段的配置和时间 loss 对比效果。</small>
+      <small>时间和配置预测的权重不变。0 倍只训练这两项，自动关闭原谱构思示范，跳过仅练动作的谱面和真人候选对照。模型仍使用自己的构思、手顺和曲线预测。比较档位时请看固定片段的验证结果。</small>
     </label>
     <label class="field" id="levarePreparationField" hidden>局部压力与铺垫学习
       <select id="v2TrainLevarePreparation">
@@ -2298,12 +2299,12 @@
   </main>
   <script src="/workspace_logs.js"></script>
   <script src="/chart_preview.js?v=20261122-generation-history"></script>
-  <script src="/app.js?v=levare-v2-preparation"></script>
+  <script src="/app.js?v=levare-v2-token-only"></script>
   <script src="/reference_tempo.js?v=levare-v1" onerror="document.getElementById('v2ReferenceBadge').textContent='请重启此 WebUI 服务后刷新'"></script>
   <script src="/v2_intensity.js?v=levare-v1"></script>
   <script src="/review_exchange.js"></script>
   <script src="/candidate_feedback.js?v=20261122-generation-history"></script>
-  <script src="/workspace.js?v=levare-v2-preparation"></script>
+  <script src="/workspace.js?v=levare-v2-token-only"></script>
   <script src="/generation_queue.js?v=levare-v2-validation"></script>
 </body>
 </html>

@@ -5,7 +5,7 @@ Checkpoint configuration remains authoritative for loading and exact resume.
 
 import math
 
-from maichart.levare.family import LEVARE_FAMILIES, LEVARE_V2_FAMILY, MUSIC_MODULES, PHRASE_SCOPES
+from maichart.levare.family import LEVARE_FAMILIES, LEVARE_V1_FAMILY, LEVARE_V2_FAMILY, MUSIC_MODULES, PHRASE_SCOPES
 
 PROFILE = 'composer_v2_phrase_music_20261109'
 DEFAULT_TEMPO_DETECTION = 'auto_local'
@@ -88,6 +88,16 @@ def music_learning_options(values, family, mode, saved, scope):
     return result
 
 
+def check_token_only_readers(saved, preparation, music):
+    """Do not install readers that need a separate warm-up or their own supervision."""
+    if saved.get('family') == LEVARE_V1_FAMILY:
+        raise ValueError('从 Levare v1 首次升级到 v2 需要训练配置组。请先使用非零辅助任务比重，再从 v2 检查点微调。')
+    if ((preparation and not saved.get('levare_preparation'))
+            or (music['levare_phrasing'] and not saved.get('levare_phrasing'))
+            or (music['levare_interval'] and not saved.get('levare_interval'))):
+        raise ValueError('辅助任务比重为 0 时无法首次训练局部压力、采音或间隔预判。请设为自动沿用检查点，或使用非零比重升级。')
+
+
 def resolve_preparation(requested, family, mode, saved, scope):
     """Fresh v2 opts in. An exact resume cannot change the acoustic grid."""
     if requested not in ('auto', 'on', 'off'):
@@ -121,6 +131,11 @@ def resolve_levare_options(payload, family, mode):
     resolved = dict(payload, intent_policy='off', timing_recovery='off')
     # Exact resume and frozen scopes must inherit every supported parent option.
     if mode != 'fresh' and not (family == LEVARE_V2_FAMILY and mode == 'finetune' and scope in ('auto', 'all')):
+        return resolved
+    if mode == 'finetune' and str(resolved.get('levare_auxiliary_scale')) in ('0', '0.0'):
+        # Keep the writer we loaded, including its ordinary token weighting.
+        if resolved.get('musical_relation_policy', 'auto') == 'auto':
+            resolved['musical_relation_policy'] = MUSICAL_RELATION_POLICY
         return resolved
     policies = dict(
         future_configuration_policy=BOUNDARY_WRITING,

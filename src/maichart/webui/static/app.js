@@ -34,6 +34,19 @@ function validateV2NumericInputs(scope) {
     throw new Error(`请检查${node.closest('label')?.firstChild?.textContent?.trim() || '数值参数'}的取值和步长。`);
   }
 }
+function levareAuxiliaryState() {
+  const mode = currentTrainingMode();
+  const levareV2 = currentModelFamily() === "levare_v2";
+  const saved = levareV2 && mode === "resume" && checkpointInspection.key === currentCheckpointKey()
+    && checkpointInspection.data?.valid ? checkpointInspection.data.training_contract ?? {} : null;
+  const scope = saved ? saved.finetune_scope ?? "all" : valueOrDefault("#v2TrainFinetuneScope", "auto");
+  const supported = levareV2 && ["auto", "all", "music_reading"].includes(scope);
+  const editable = supported && mode === "finetune";
+  const visible = editable || (supported && saved !== null);
+  const scale = saved ? saved.levare?.auxiliary_scale ?? 1 : valueOrDefault("#v2TrainLevareAuxiliaryScale", "1");
+  return {editable, visible, tokenOnly:visible && String(scale) === "0"};
+}
+
 function composerV2TrainingPayload(options={}) {
   const payload={model_family:currentModelFamily(), ...trainingSourcePaths(options),
     manifests:selectedTrainingManifests(),mode:currentTrainingMode(),
@@ -41,6 +54,7 @@ function composerV2TrainingPayload(options={}) {
     init_checkpoint:valueOrDefault("#trainingCheckpointPath","").trim()||null,
     checkpoint_dir:valueOrDefault("#checkpointDir","checkpoints/"+currentModelFamily()).trim()};
   const strings=new Set(["slide_route_learning","activation_checkpointing","music_context","lr_schedule","precision","cache_dir","audio_backend","mert_model","validation_manifest","prepare_device","device","validation_source","timing_recovery","onset_readout","rhythm_structure","intensity_curve","reviewed_reference_policy","auto_quality_policy","difficulty_source","open_mdp_dir","chartgate_dir","batch_layout","local_audio_block_beats","attention_projection_packing","decoder_flash_attention"]);
+  const auxiliary = levareAuxiliaryState();
   strings.add("musical_context");
   for(const key of LEVARE_GROUP_FIELDS)strings.add(key);
   for(const key of ["musical_relation_policy", "future_configuration_policy", "spatial_policy", "finetune_scope", "intent_policy"])strings.add(key);
@@ -49,7 +63,7 @@ function composerV2TrainingPayload(options={}) {
   for(const key of COMPOSER_V2_FIELDS) {
     if(LEVARE_GROUP_FIELDS.includes(key) && payload.model_family!=='levare_v2')continue;
     if(['levare_demonstrations','levare_auxiliary_scale'].includes(key)
-        && (payload.mode!=='finetune' || element('#'+v2FieldId(key))?.disabled))continue;
+        && (!auxiliary.editable || element('#'+v2FieldId(key))?.disabled))continue;
     if(key==='song_layers' && payload.mode!=='fresh')continue;
     const raw=valueOrDefault("#"+v2FieldId(key),"").trim();
     if (['musical_context','musical_context_probability','timing_recovery'].includes(key)
@@ -71,7 +85,8 @@ function composerV2TrainingPayload(options={}) {
     delete payload.future_configuration_weight;
   if (["levare_v1", "levare_v2"].includes(payload.model_family)) {
     const preferences = valueOrDefault("#levarePreferencesPath", "").trim();
-    if (preferences) payload.levare_preferences = preferences;
+    if (Number(payload.levare_auxiliary_scale) === 0) payload.levare_demonstrations = 'off';
+    else if (!auxiliary.tokenOnly && preferences) payload.levare_preferences = preferences;
   }
   if(payload.mode!=='finetune')delete payload.finetune_scope;
   if(payload.lr_schedule==='constant')delete payload.lr_decay_end_step;
@@ -112,7 +127,10 @@ function composerV2TrainingPayload(options={}) {
 }
 
 function assertV2AutoQualitySources(options, capabilities) {
-  if (options.mechanics_manifests?.length && !handPlanEnabled())
+  const {tokenOnly} = levareAuxiliaryState();
+  if (tokenOnly && !capabilities?.levare_v2_token_only)
+    throw new Error('当前后台不支持辅助任务比重 0 倍。请在已有任务结束后重启 WebUI。');
+  if (!tokenOnly && options.mechanics_manifests?.length && !handPlanEnabled())
     throw new Error('所选来源含「仅练动作」。请启用「下一组动作预判」，或将该来源改为「完整学习」。');
   if ((options.hand_plan_policy==='contact_plan_v1' || options.mechanics_manifests?.length)
       && !capabilities?.composer_v2_hand_plan)
@@ -623,6 +641,8 @@ function applyComposerV2Inspection(data) {
   for (const key of LEVARE_GROUP_FIELDS) saved[key] = data.model_config?.[key] ? 'on' : 'off';
   saved.levare_demonstrations = data.training_contract?.levare?.demonstrations ?? "auto";
   saved.levare_auxiliary_scale = data.training_contract?.levare?.auxiliary_scale ?? 1;
+  if (saved.levare_auxiliary_scale === 0)
+    saved.hand_label_limit = data.training_contract?.hand_labels?.validation?.limit ?? '';
   if (data.model_config?.levare_interval) saved.levare_phrasing = "interval";
   if (data.model_config?.levare_motion_reprise) saved.levare_reprise = "motion";
   if (data.model_config?.levare_response && !data.model_config?.levare_interval)
@@ -1167,6 +1187,10 @@ function composerV2TrainingView(task) {
   const settings=result.effective_settings||{},config=runtime.model_config||{};
   const modelFamily = result.model_family || runtime.family || config.family || settings.model_family;
   const levare = ["levare_v1", "levare_v2"].includes(modelFamily);
+  const auxiliaryScale = n(metrics, 'levare_auxiliary_scale') ?? n(settings, 'levare_auxiliary_scale');
+  const tokenOnly = auxiliaryScale === 0;
+  if (tokenOnly) slideSteps.clear();
+  const auxiliaryRows = (...rows) => tokenOnly ? [] : rows;
   const autoQualitySources=settings.auto_quality_scope?.mode==='selected'
     ? formatV2AutoQualityScope(settings.auto_quality_scope,new Map(datasetWorkspaceState.items.map(item=>[item.manifest,item.name])))
     : '';
@@ -1217,9 +1241,11 @@ function composerV2TrainingView(task) {
     ['时间 token loss（同一累计范围）',show(n(metrics,'time_loss'))],
     ['拍内落点 loss',show(n(metrics,'phase_loss'))],
     ['配置 token loss（同一累计范围）',show(n(metrics,'component_loss'))],
+    ...(n(metrics,'objective_loss')===null?[]:[['反向传播总目标',show(n(metrics,'objective_loss'))]]),
     ...(n(metrics,'levare_demo_probability')===null?[]:[['最近一步原谱构思示范概率（上限）',show(n(metrics,'levare_demo_probability')*100,2)+'%']]),
-    ...(n(metrics,'levare_auxiliary_scale')===null?[]:[['辅助任务比重',show(n(metrics,'levare_auxiliary_scale'),2)+' 倍']]),
-    ...(n(metrics,'full_strength_objective_loss')===null?[]:[['按原比重计算的总目标（仅对照）',show(n(metrics,'full_strength_objective_loss'))]]),
+    ...(auxiliaryScale===null?[]:[['辅助任务比重',tokenOnly
+        ? '0 倍（仅主任务，辅助指标仅做验证）' : show(auxiliaryScale,2)+' 倍']]),
+    ...(tokenOnly || n(metrics,'full_strength_objective_loss')===null?[]:[['按原比重计算的总目标（仅对照）',show(n(metrics,'full_strength_objective_loss'))]]),
     [`完整轮训练 loss（${latestEpoch}）`,show(trainEpoch)],
     [`验证 loss（${latestEpoch}）`,show(n(complete,'validation_loss'))],
     [`验证拍内落点 loss（${latestEpoch}）`,show(n(complete,'validation_phase_loss'))],
@@ -1265,10 +1291,12 @@ function composerV2TrainingView(task) {
       ['音乐与写法联动学习',runtime.musical_relation_policy==='musical_relations_v1'
         ? `已启用 · 乐句强化上限 ${show(n(runtime,'musical_relation_fraction')*100,1)}%`
         : runtime.musical_relation_policy==='off' ? '关闭' : '未记录'],
-      ['盘面走势学习',({disk_geometry_v1:'Slide 轨迹与前文走势',slide_geometry_v1:'仅 Slide 轨迹'})[runtime.spatial_policy ?? config.spatial_policy] || '关闭'],
-      ['编排构思学习',levare?(modelFamily==='levare_v2'?'全曲构思与配置组':'全曲构思'):(runtime.intent_policy ?? config.intent_policy ?? settings.intent_policy)==='phrase_intent_v1'?'已启用（实验）':'关闭'],
+      [tokenOnly ? '盘面走势预测' : '盘面走势学习',({disk_geometry_v1:'Slide 轨迹与前文走势',slide_geometry_v1:'仅 Slide 轨迹'})[runtime.spatial_policy ?? config.spatial_policy] || '关闭'],
+      [tokenOnly ? '编排构思预测' : '编排构思学习',levare?(modelFamily==='levare_v2'?'全曲构思与配置组':'全曲构思'):(runtime.intent_policy ?? config.intent_policy ?? settings.intent_policy)==='phrase_intent_v1'?'已启用（实验）':'关闭'],
       ['下一组动作预判',handPolicyNames[runtime.hand_plan_policy ?? config.hand_plan_policy ?? settings.hand_plan_policy] || '关闭'],
-      ['局部写法学习',runtime.future_configuration_policy==='audio_writing_v4'
+      [tokenOnly ? '局部写法预测' : '局部写法学习',tokenOnly && runtime.future_configuration_policy && runtime.future_configuration_policy!=='off'
+        ? '保留预测，训练不计算写法损失'
+        : runtime.future_configuration_policy==='audio_writing_v4'
         ? `乐句衔接与留白 · 学习权重 ${show(n(runtime,'future_configuration_weight'))}`
         :runtime.future_configuration_policy==='audio_grid_v4'
         ? `空拍与重音位置 · 学习权重 ${show(n(runtime,'future_configuration_weight'))}`
@@ -1298,15 +1326,15 @@ function composerV2TrainingView(task) {
         `第 ${peak.epoch} 轮，第 ${peak.batch} 批 · ${peak.tokens} token · ${peak.edit ? '含补写练习' : peak.writer_pairs ? '含构思对照' : '常规写谱'}${peak.preference_pairs ? ' · 含真人 A/B' : ''}${peak.gru_capture ? ' · 录制 GPU 指令' : ''}`]);
     }
   }
-  const labels = result.composer_v2_hand_labels?.train;
+  const labels = result.composer_v2_hand_labels?.[tokenOnly ? "validation" : "train"];
   if (labels) {
-    cards.push(["手顺标注", [
+    cards.push([tokenOnly ? "验证集手顺标注" : "手顺标注", [
       ["选中谱面（去重后）", show(n(labels, "unique_selected"), 0)],
       ["已有缓存 / 本次新建", `${labels.hits} / ${labels.built}`],
       ["没有可用手顺的谱面", show(n(labels, "no_labels"), 0)],
     ]]);
   }
-  const groupMetrics = metrics?.levare_losses;
+  const groupMetrics = tokenOnly ? null : metrics?.levare_losses;
   const reader = result.levare_group_reader;
   if (modelFamily === "levare_v2" && reader?.cache) {
     cards.push(["配置组读谱初始化", [
@@ -1318,7 +1346,9 @@ function composerV2TrainingView(task) {
   }
   const groupValidation = [complete, checkpointValidation].filter(row =>
     row?.validation_group_relations || Array.isArray(row?.validation_group_choices)
-    || row?.validation_group_examples != null || row?.validation_levare_group_loss != null)
+    || row?.validation_group_examples != null || row?.validation_levare_group_loss != null
+    || row?.validation_pressure_mae != null || row?.validation_phrasing || row?.validation_interval
+    || row?.validation_continuity || row?.validation_reprise_count != null)
     .sort((a,b) => Number(b.optimizer_steps || 0) - Number(a.optimizer_steps || 0))[0];
   if (modelFamily === "levare_v2" && (groupMetrics || groupValidation)) {
     const choices = groupValidation?.validation_group_choices;
@@ -1346,9 +1376,9 @@ function composerV2TrainingView(task) {
       const gain = key => Number.isFinite(stats?.[key]?.improvement)
         ? (100*stats[key].improvement).toFixed(1)+"%" : "暂无对照";
       cards.push(["采音与动作衔接", [
-        ["有效更新步数（累计）", show(n(metrics, "levare_phrasing_updates"), 0)],
+        ...auxiliaryRows(["有效更新步数（累计）", show(n(metrics, "levare_phrasing_updates"), 0)]),
         ...(metrics?.levare_phrasing_lr != null ? [["新增采音模块学习率", show(n(metrics, "levare_phrasing_lr"), 8)]] : []),
-        ["采音与动作预测损失", show(n(groupMetrics, "levare_phrasing_loss"))],
+        ...auxiliaryRows(["采音与动作预测损失", show(n(groupMetrics, "levare_phrasing_loss"))]),
         ["下列百分比", "相对仅看拍位、速度和难度，误差减少多少"],
         ["落音 / 同押", gain("attack")+" / "+gain("chord")],
         ["星头 / 起滑 / 到尾", [gain("slide"), gain("trace"), gain("tail")].join(" / ")],
@@ -1361,7 +1391,7 @@ function composerV2TrainingView(task) {
       const interval = groupValidation?.validation_interval;
       const hit = rate => Number.isFinite(rate) ? (100*rate).toFixed(1)+"%" : "等待验证";
       cards.push(["下一次落音间隔", [
-        ["间隔预测损失", show(n(groupMetrics, "levare_interval_loss"))],
+        ...auxiliaryRows(["间隔预测损失", show(n(groupMetrics, "levare_interval_loss"))]),
         ...(metrics?.levare_interval_lr != null ? [["新增间隔模块学习率", show(n(metrics, "levare_interval_lr"), 8)]] : []),
         ["只看前文与节拍的命中率", hit(interval?.history_hit)],
         ["加上音乐后的命中率", hit(interval?.music_hit)],
@@ -1405,11 +1435,12 @@ function composerV2TrainingView(task) {
       const percent = value => Number.isFinite(value) ? (100*value).toFixed(1)+"%" : "暂无对照";
       const baseline = groupValidation?.validation_pressure_prior_mae;
       cards.push(["局部压力与配置铺垫", [
-        ["有效更新步数（累计）", show(n(metrics, "levare_preparation_updates"), 0)],
+        ...auxiliaryRows(["有效更新步数（累计）", show(n(metrics, "levare_preparation_updates"), 0)]),
         ...(metrics?.levare_preparation_lr != null ? [["新增铺垫模块学习率", show(n(metrics, "levare_preparation_lr"), 8)]] : []),
-        ["局部压力与走势损失", show(n(groupMetrics, "levare_pressure_loss"))],
-        ["后续变化预判损失", show(n(groupMetrics, "levare_anticipation_loss"))],
-        ["铺垫写法选择损失", show(n(groupMetrics, "levare_preparation_loss"))],
+        ...auxiliaryRows(
+          ["局部压力与走势损失", show(n(groupMetrics, "levare_pressure_loss"))],
+          ["后续变化预判损失", show(n(groupMetrics, "levare_anticipation_loss"))],
+          ["铺垫写法选择损失", show(n(groupMetrics, "levare_preparation_loss"))]),
         ["验证压力误差（加权音符 / 秒）", show(n(groupValidation, "validation_pressure_mae"))],
         ...(Number.isFinite(baseline) ? [["只用强化曲线折算时的误差", show(baseline)]] : []),
         ["验证明显起伏方向命中率", percent(direction)],
@@ -1421,18 +1452,19 @@ function composerV2TrainingView(task) {
         ] : []),
       ]]);
     }
-    cards.push(["配置组学习（本次训练均值）", [
-      ["含有效配置组的更新步数（累计）", show(n(metrics, "levare_group_updates"), 0)],
+    cards.push([tokenOnly ? "配置组验证" : "配置组学习（本次训练均值）", [
+      ...auxiliaryRows(["含有效配置组的更新步数（累计）", show(n(metrics, "levare_group_updates"), 0)]),
       ["配置组当前学习率", show(n(metrics, "levare_group_lr"), 8)],
       ...(config.levare_reprise ? [["乐句呼应", repriseLabel(config)]] : []),
       ...(metrics?.levare_author_lr != null
         ? [["新增成稿记忆与动作连接学习率", show(n(metrics, "levare_author_lr"), 8)]] : []),
-      ["有效监督权重", show(n(groupMetrics, "levare_group_mass"), 1)],
-      ["配置组总损失", show(n(groupMetrics, "levare_group_loss"))],
-      ["动作辨认损失", show(n(groupMetrics, "levare_recognition_loss"))],
-      ["写法选择损失", show(n(groupMetrics, "levare_selection_group_loss"))],
-      ["动作关系损失", show(n(groupMetrics, "levare_interaction_loss"))],
-      ["写法执行损失", show(n(groupMetrics, "levare_execution_loss"))],
+      ...auxiliaryRows(
+        ["有效监督权重", show(n(groupMetrics, "levare_group_mass"), 1)],
+        ["配置组总损失", show(n(groupMetrics, "levare_group_loss"))],
+        ["动作辨认损失", show(n(groupMetrics, "levare_recognition_loss"))],
+        ["写法选择损失", show(n(groupMetrics, "levare_selection_group_loss"))],
+        ["动作关系损失", show(n(groupMetrics, "levare_interaction_loss"))],
+        ["写法执行损失", show(n(groupMetrics, "levare_execution_loss"))]),
       ["验证配置组损失", show(n(groupValidation, "validation_levare_group_loss"))],
       ["验证有效监督权重", show(n(groupValidation, "validation_levare_group_mass"), 1)],
       ...(starts ? [["真实起手排在其他位置前的比例（定拍前 → 定拍后）",
@@ -1501,20 +1533,24 @@ function composerV2TrainingView(task) {
         ['计算与等待（秒 / 批）',show(compute,3)]]]);
     }
   }
-  if(['rate_curve_v1','rate_curve_enhanced_v1'].includes(config.intensity_policy) || metrics?.curve_loss!=null || complete?.validation_curve_loss!=null) {
-    const errors=complete?.validation_curve_mae||[];
-    const extremes=complete?.validation_curve_extremes||metrics?.validation_curve_extremes;
-    cards.push(['疏密曲线学习',[
-      ['曲线训练 loss',show(n(metrics,'curve_loss'))],['反向传播总目标',show(n(metrics,'objective_loss'))],
-      ['曲线验证 loss',show(n(complete,'validation_curve_loss'))],
+  // Keep all curve readings on the same validation step, even for older logs
+  // whose intermediate checks did not include the mean absolute errors.
+  const curveValidation=checkpointValidation ?? complete ?? metrics;
+  if(['rate_curve_v1','rate_curve_enhanced_v1'].includes(config.intensity_policy) || metrics?.curve_loss!=null || curveValidation?.validation_curve_loss!=null) {
+    const errors=curveValidation?.validation_curve_mae ?? [];
+    const extremes=curveValidation?.validation_curve_extremes;
+    cards.push([tokenOnly ? '疏密曲线验证' : '疏密曲线学习',[
+      ...auxiliaryRows(['曲线训练 loss',show(n(metrics,'curve_loss'))]),
+      ['曲线验证 loss',show(n(curveValidation,'validation_curve_loss'))],
       ['出音频率平均误差（次/秒）',show(errors[0])],['同拍额外物量平均误差（个/秒）',show(errors[1])],
       ...(extremes ? [['密段平均误差（组/秒）',show(extremes[0])],['零落音段预测（组/秒）',show(extremes[1])]] : [])]]);
   }
-  if(['ordered_future_v1','audio_writing_v2','audio_writing_v3','audio_grid_v4','audio_writing_v4'].includes(runtime.future_configuration_policy ?? config.future_configuration_policy)) {
+  if(['ordered_future_v1','audio_writing_v2','audio_writing_v3','audio_grid_v4','audio_writing_v4'].includes(runtime.future_configuration_policy ?? config.future_configuration_policy)
+      || checkpointValidation?.validation_future_configuration_loss != null) {
     const rows=[
-      ['训练写法 loss',show(n(metrics,'future_configuration_loss'))],
-      ['验证写法 loss',show(n(complete,'validation_future_configuration_loss'))]];
-    cards.push(['局部写法学习',rows]);
+      ...auxiliaryRows(['训练写法 loss',show(n(metrics,'future_configuration_loss'))]),
+      ['验证写法 loss',show(n(checkpointValidation,'validation_future_configuration_loss') ?? n(complete,'validation_future_configuration_loss'))]];
+    cards.push([tokenOnly ? '局部写法验证' : '局部写法学习',rows]);
   }
   if((runtime.intent_policy ?? config.intent_policy ?? settings.intent_policy)==='phrase_intent_v1') {
     cards.push(['编排构思学习',[
@@ -1525,10 +1561,11 @@ function composerV2TrainingView(task) {
       ['候选分数改变量',show(n(metrics,'intent_logit_shift'))],
       ['验证误差（原示范 / 倒序示范）',show(n(complete,'validation_intent_reconstruction_loss'))+' / '+show(n(complete,'validation_intent_shuffled_support_loss'))]]]);
   }
-  if (handPolicyNames[runtime.hand_plan_policy ?? config.hand_plan_policy ?? settings.hand_plan_policy]) {
-    const calibration=complete?.validation_hand_plan_calibration;
-    const rows=[['训练动作 loss',show(n(metrics,'hand_plan_loss'))],
-      ['验证动作 loss',show(n(complete,'validation_hand_plan_loss'))]];
+  if (handPolicyNames[runtime.hand_plan_policy ?? config.hand_plan_policy ?? settings.hand_plan_policy]
+      || checkpointValidation?.validation_hand_plan_loss != null) {
+    const calibration=checkpointValidation?.validation_hand_plan_calibration ?? complete?.validation_hand_plan_calibration;
+    const rows=[...auxiliaryRows(['训练动作 loss',show(n(metrics,'hand_plan_loss'))]),
+      ['验证动作 loss',show(n(checkpointValidation,'validation_hand_plan_loss') ?? n(complete,'validation_hand_plan_loss'))]];
     if (calibration) {
       rows.push(['可对照的弱标注触点',String(calibration.weak_contacts)],
         ['左右手概率均方误差 / 各半基线',show(calibration.mean_squared_probability_error)+' / '+show(calibration.neutral_error)]);
@@ -1537,9 +1574,10 @@ function composerV2TrainingView(task) {
         '算法参照支持 '+Math.round(bin.weak_agreement*100)+'%']);
     }
     cards.push(['下一组动作预判 · 与算法参照对照',rows]);
-    if (complete?.validation_hand_memory_evidence) {
+    const evidence = checkpointValidation?.validation_hand_memory_evidence ?? complete?.validation_hand_memory_evidence;
+    if (evidence) {
       const names={first_left:'首触点左右手',second_left:'第二触点左右手',same_previous:'前后同手',same_pair:'同拍共手',same_return:'回到原键同手'};
-      const measures=Object.entries(complete.validation_hand_memory_evidence).map(([field,v])=>[
+      const measures=Object.entries(evidence).map(([field,v])=>[
         names[field],`较强 ${v.strong} / 可评估 ${v.evaluated}，与弱标注分歧 ${v.weak_disagreements}`]);
       cards.push(['写完后的手顺读出',measures]);
     }
@@ -1551,10 +1589,11 @@ function composerV2TrainingView(task) {
     if(step!==null && (row.spatial_effect || n(row,'validation_slide_geometry_loss')!==null))checks.set(step,row);
   }
   const spatialChecks=[...checks].sort((a,b)=>a[0]-b[0]);
-  if(['slide_geometry_v1','disk_geometry_v1'].includes(spatial) || slideSteps.size){
+  const spatialTitle=tokenOnly ? '盘面走势验证' : '盘面走势学习效果';
+  if(['slide_geometry_v1','disk_geometry_v1'].includes(spatial) || slideSteps.size || spatialChecks.length){
     const [step,last]=spatialChecks.at(-1)||[];
     const effect=last?.spatial_effect;
-    const rows=[['Slide 轨迹训练 loss（累计）',show(n(metrics,'slide_geometry_loss'))],
+    const rows=[...auxiliaryRows(['Slide 轨迹训练 loss（累计）',show(n(metrics,'slide_geometry_loss'))]),
                 ['Slide 轨迹验证 loss',show(n(last,'validation_slide_geometry_loss'))]];
     if(step!=null)rows.push(['最近验证',`第 ${step} 步`]);
     if(effect?.slide){
@@ -1572,7 +1611,7 @@ function composerV2TrainingView(task) {
         runtime.spatial_validation_enabled?'等待验证抽查':'本次训练未记录对照；新版训练会在验证时抽查']);
     }
     if(effect && !effect.slide)rows.push(['轨迹预测误差','这次验证没有可用的 Slide 轨迹']);
-    cards.splice(1,0,['盘面走势学习效果',rows]);
+    cards.splice(1,0,[spatialTitle,rows]);
   }
   if (runtime.timing_recovery?.policy==='gesture_pairs_v1' && metrics?.gesture_pairs_seen!=null) {
     cards.push(['同曲配置走势对照',[['本次配对练习次数',metrics.gesture_pairs_seen]]]);
@@ -1589,7 +1628,7 @@ function composerV2TrainingView(task) {
       ['与原谱不同',metrics.layout_replay_changed]]]);
   }
   return {status,progress:amount,knownTarget:target>0,indeterminate:preparing,cards,history,validationHistory,
-    slideSteps:[...slideSteps].sort((a,b)=>a[0]-b[0]).slice(-40),spatialChecks:spatialChecks.slice(-8),
+    slideSteps:[...slideSteps].sort((a,b)=>a[0]-b[0]).slice(-40),spatialChecks:spatialChecks.slice(-8),spatialTitle,
     note:'累计训练 loss 可能掩盖近期退步，请同时查看固定片段验证与非相位时序 loss。验证批数上限为 0 时，每次都检查全部可评估片段。'
       + (modelFamily === 'levare_v2' ? ' 动作辨认检查已写出的配置，遮住关系标签后，首选匹配任意一项实际关系即计一次。它不衡量配置是否贴歌。同一处可有多种关系，分项分母不能相加。候选位的含义随前文变化，次数不代表写法种类。' : '')
       + (groupValidation?.validation_continuity ? ' 完整拍位要求整拍数字和拍内分数全对，跳过每首的第一组。等间隔指此前三个间隔的拍数相同。起手类型只看一组的第一个音符，规律取自前面至少四组。其他合理写法也可能与原谱不同。' : '')
@@ -1611,7 +1650,7 @@ function renderComposerV2TrainingMetrics(task,panel,source,groups) {
     const list=document.createElement('dl');list.className='training-metric-list';
     for(const [label,value] of rows){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value;list.append(dt,dd);}
     card.append(heading,list);groups.appendChild(card);
-    if(title==='盘面走势学习效果' && view.slideSteps.length>=2){
+    if(title===view.spatialTitle && view.slideSteps.length>=2){
       const points=view.slideSteps, first=points[0],last=points.at(-1);
       const ys=points.map(p=>p[1]),low=Math.min(...ys),high=Math.max(...ys);
       const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
@@ -1625,7 +1664,7 @@ function renderComposerV2TrainingMetrics(task,panel,source,groups) {
       caption.textContent=`第 ${first[0]}–${last[0]} 步 · 累计轨迹 loss ${first[1].toFixed(4)} → ${last[1].toFixed(4)}`;
       card.append(svg,caption);
     }
-    if(title==='盘面走势学习效果' && view.spatialChecks.length>1){
+    if(title===view.spatialTitle && view.spatialChecks.length>1){
       const details=document.createElement('details'),summary=document.createElement('summary');
       summary.textContent='最近验证对照';details.appendChild(summary);
       const table=document.createElement('table');table.className='v2-epoch-table';
@@ -4851,6 +4890,37 @@ function updateV2SongLayers() {
   field.placeholder = inspection?.valid ? '' : '检查后显示';
 }
 
+function updateLevareAuxiliaryControls() {
+  const resume = currentTrainingMode() === "resume";
+  const {editable, visible, tokenOnly} = levareAuxiliaryState();
+  for (const name of ["Demonstrations", "AuxiliaryScale"]) {
+    const field = element("#levare" + name + "Field");
+    const control = element("#v2TrainLevare" + name);
+    if (!field || !control) continue;
+    field.hidden = !visible || (tokenOnly && name === "Demonstrations");
+    control.disabled = !editable || field.hidden;
+    if (name === "Demonstrations") control.querySelector('[value="auto"]').textContent = resume
+      ? "沿用原任务的示范进度" : "自动（本次微调从 50% 逐渐降至 0）";
+  }
+  for (const id of ["levarePreferencesPath", "levarePreferencesFile"]) {
+    const input = element("#" + id);
+    if (input) input.disabled = tokenOnly;
+  }
+  const preferencesHelp = element("#levarePreferencesHelp");
+  if (preferencesHelp) preferencesHelp.textContent = tokenOnly ? "仅主任务模式不使用候选对照文件。" : resume
+    ? "留空会沿用检查点记录的对照文件。迁移路径时请选择同一份内容。"
+    : "可以粘贴工作台的候选反馈文件路径。留空时关闭这项训练。";
+  const handLabel = element("#v2HandLimitField");
+  if (handLabel) {
+    handLabel.firstChild.textContent = tokenOnly ? "手顺标注验证谱面上限" : "手顺标注训练谱面上限";
+    handLabel.querySelector("input").placeholder = tokenOnly ? "32" : "128";
+    handLabel.querySelector("small").textContent = tokenOnly
+      ? "只为验证准备标注。留空或填正数最多标注 32 张，填 0 不限张数。"
+      : "0 为全量。上限只影响手顺弱标注，其余谱面仍按原用途学习。";
+  }
+  return tokenOnly;
+}
+
 function updateTrainingControls() {
   updateV2SongLayers();
   const v2Resume=usesComposerV2Controls(currentModelFamily()) && currentTrainingMode()==="resume";
@@ -4917,17 +4987,7 @@ function updateTrainingControls() {
       if (intentOnly.disabled && scope.value === "intent_only") scope.value = "auto";
     }
   }
-  for (const name of ["Demonstrations", "AuxiliaryScale"]) {
-    const field = element("#levare" + name + "Field");
-    const control = element("#v2TrainLevare" + name);
-    if (!field || !control) continue;
-    const enabled = groupFamily && currentTrainingMode() === "finetune"
-      && ["auto", "all", "music_reading"].includes(valueOrDefault("#v2TrainFinetuneScope", "auto"));
-    field.hidden = !enabled && !(groupFamily && v2Resume);
-    control.disabled = !enabled;
-    if (name === "Demonstrations") control.querySelector('[value="auto"]').textContent = v2Resume
-      ? "沿用原任务的示范进度" : "自动（本次微调从 50% 逐渐降至 0）";
-  }
+  const tokenOnly = updateLevareAuxiliaryControls();
   if (targetEvents && currentTrainingMode() !== 'fresh' && inspection?.valid
       && inspection.model_config?.sequence_policy !== 'continuous_events_v1') {
     targetEvents.disabled = true;
@@ -4994,7 +5054,9 @@ function updateTrainingControls() {
   const intentNote = element("#levareTrainIntentNote");
   if (intentNote) {
     intentNote.hidden = !levare;
-    intentNote.textContent = groupFamily
+    intentNote.textContent = tokenOnly
+      ? "训练只计算时间和配置损失，保留模型自己的构思、手顺和曲线预测。「写法学习权重」和「星轨写法监督」在 0 倍时不生效。辅助指标在验证时计算。"
+      : groupFamily
       ? "Levare v2 根据全曲、已写段落和未结束的长动作选择写法。新训练和全部参数微调会区分交互、楼梯和双押位移，结合实际速度学习连扫或逐组按。旧检查点断点续训沿用原有能力。"
       : "Levare v1 会从音乐和谱面学习全曲构思。";
   }
@@ -5008,10 +5070,6 @@ function updateTrainingControls() {
     const field = element("#v2Train" + id)?.closest?.("label");
     if (field) field.hidden = levare;
   }
-  const preferencesHelp = element("#levarePreferencesHelp");
-  if (preferencesHelp) preferencesHelp.textContent = v2Resume
-    ? "留空会沿用检查点记录的对照文件。迁移路径时请选择同一份内容。"
-    : "可以粘贴工作台的候选反馈文件路径。留空时关闭这项训练。";
   const v2LocalAudio=element('#v2TrainLocalAudioBlockBeats');
   const intentField=element('#v2TrainIntentPolicy');
   if(intentField) {
@@ -6202,7 +6260,9 @@ function renderMechanicsSources() {
     const path=select.dataset.mechanicsSource;
     select.value=(resume?inherited.some(p=>sameAuditManifest(p,path)):datasetWorkspaceState.mechanicsSources.has(path))?'mechanics':'full';
   }
-  element('#v2MechanicsSourceHelp').textContent=resume?'续训沿用上次保存的用途。':
+  element('#v2MechanicsSourceHelp').textContent=levareAuxiliaryState().tokenOnly
+    ? '辅助任务比重为 0 倍，训练跳过「仅练动作」的谱面。请至少保留一个「完整学习」来源。'
+    : resume?'续训沿用上次保存的用途。':
     hasRoles && !handPlanEnabled()?'选中的来源含「仅练动作」。请开启「下一组动作预判」，或将该来源改为「完整学习」。':
     items.length?'精选谱可用「完整学习」。普通谱可用「仅练动作」，只训练动作预判。至少保留一个完整学习来源。':'当前单份清单按保存的用途学习。要给多个谱库分别设置用途，请先选择本次训练来源。';
 }
@@ -6531,7 +6591,7 @@ function renderProcessingErrors(errors) {
 let trainingSourcePreview = null;
 const TRAINING_PREVIEW_KINDS = {
   included: "实际纳入训练（含权重）",
-  held_out: "槽位／定数过滤与验证留出",
+  held_out: "用途、槽位、定数过滤与验证留出",
   excluded: "质量整谱排除",
   context: "上下文或单项屏蔽片段",
   restored: "跨库重新纳入",
@@ -6541,7 +6601,7 @@ const TRAINING_PREVIEW_KINDS = {
 function trainingSourcePreviewOptions() {
   if (!usesComposerV2Controls(currentModelFamily())) return null;
   const payload = composerV2TrainingPayload();
-  const keys = ["mode", "quality_enabled", "auto_quality_policy", "auto_quality_manifests", "mechanics_manifests", "hand_plan_policy", "difficulty_source", "min_level", "max_level",
+  const keys = ["mode", "quality_enabled", "auto_quality_policy", "auto_quality_manifests", "mechanics_manifests", "hand_plan_policy", "levare_auxiliary_scale", "finetune_scope", "difficulty_source", "min_level", "max_level",
     "min_declared_level", "difficulty_slots", "limit_charts", "cache_dir", "init_checkpoint",
     "validation_source", "validation_manifest", "holdout_fraction", "seed", "open_mdp_dir", "chartgate_dir"];
   return Object.fromEntries(keys.filter(key => payload[key] !== undefined).map(key => [key, payload[key]]));
@@ -6629,7 +6689,7 @@ function renderTrainingSourcePreviewOverview(data, sourceNames) {
     + `<div class="training-preview-metric"><strong>${inc.total_included_charts ?? 0} 张</strong><span>本次实际纳入训练</span><small>总权重份额 ${inc.total_weight_sum ?? 0}</small></div>`
     + `<div class="training-preview-metric"><strong>${escapeHtml(enabledSlots)}</strong><span>启用难度槽位（定数 ${escapeHtml(lvlRange)}）</span><small>${escapeHtml(slotParts)}</small></div>`
     + `<div class="training-preview-metric"><strong>权重分布</strong><span>各档位入训张数</span><small>${escapeHtml(tierParts)}</small></div>`
-    + `<div class="training-preview-metric"><strong>过滤与验证留出</strong><span>不进入训练梯度</span><small>槽位过滤 ${slotDropped} · 定数过滤 ${lvlDropped} · 验证留出 ${valHeld}</small></div>`
+    + `<div class="training-preview-metric"><strong>过滤与验证留出</strong><span>不进入训练梯度</span><small>槽位过滤 ${slotDropped} · 定数过滤 ${lvlDropped} · 验证留出 ${valHeld}${heldReasons.mechanics_skipped ? ' · 跳过仅练动作 ' + Number(heldReasons.mechanics_skipped) : ''}</small></div>`
     + `</div>`
     + (sourceRows
       ? `<div class="quality-table-wrap"><table class="quality-table"><thead><tr><th>训练来源数据集</th><th>实际入训</th><th>权重总和（占比）</th><th>平均权重</th><th>权重结构</th><th>排除与留出</th></tr></thead><tbody>${sourceRows}</tbody></table></div>`
@@ -6705,6 +6765,7 @@ function renderTrainingSourcePreviewPage(reset = false) {
     invalid_declared_level:"标称定数缺失或无法解析",
     fitted_level_out_of_range:"拟合定数超出本次训练定数范围",
     validation_holdout:"自动划分至验证／终测留出集（不参与梯度更新）",
+    mechanics_skipped:"辅助任务比重为 0 倍，跳过仅练动作的谱面",
     auto_screen_clean:"大数据自动筛选：干净整谱放行",
     auto_segment_muri_mask:"大数据自动筛选：局部屏蔽硬无理后入训",
   };
@@ -10058,6 +10119,11 @@ on("#levarePreferencesFile", "change", (event) =>
   upload("levare_preferences", event.target.files[0], "#levarePreferencesPath", "#levarePreferencesUploadStatus"));
 on("#trainingCompatibility", "change", updateTrainingModelChoices);
 on("#v2RestoreLearning", "click", restoreRecommendedLearning);
+on("#v2TrainLevareAuxiliaryScale", "change", () => {
+  updateTrainingControls();
+  invalidateTrainingSourcePreview(false);
+  saveSettings();
+});
 on("#v2TrainFinetuneScope", "change", () => {
   updateTrainingControls();
   renderMechanicsSources();

@@ -138,6 +138,18 @@ def check_weighted_objective():
         actual, small_aux = torch.autograd.grad(reduced, (logits, auxiliary))
         torch.testing.assert_close(expected, actual)
         torch.testing.assert_close(small_aux, .25 * full_aux)
+        model.auxiliary_scale = 0.
+        # Even a broken teacher must not contaminate CE via 0 * NaN, nor
+        # can it get a zero gradient that would trigger AdamW weight decay.
+        broken = dict(output, levare_plan_loss=auxiliary * float('nan'),
+                      levare_group_loss=auxiliary, curve_rates=None)
+        with patch('maichart.composer_v2.hand_plan.supervision', side_effect=AssertionError):
+            only, metrics = model.loss(broken, batch)
+        torch.testing.assert_close(only, ce)
+        assert set(metrics) == {'loss', 'token_loss', 'component_loss', 'time_loss', 'phase_loss', 'token_count'}
+        actual, unused = torch.autograd.grad(only, (logits, auxiliary), allow_unused=True)
+        torch.testing.assert_close(actual, expected)
+        assert unused is None
         model.eval()
         torch.testing.assert_close(model.loss(output, batch)[0], normal)
 

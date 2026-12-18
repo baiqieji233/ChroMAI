@@ -48,8 +48,8 @@ def parser():
     result.add_argument('--levare-preferences', help='Reviewed candidate comparison file for Levare training')
     result.add_argument('--levare-demonstrations', choices=('auto', 'off'), default='auto',
                         help='Levare v2 微调时可关闭原谱构思示范。仍用真人谱面监督全曲计划和配置组。')
-    result.add_argument('--levare-auxiliary-scale', type=float, choices=(1., .5, .25),
-                        help='Levare v2 微调辅助任务比重。默认 1，保留主谱面交叉熵的原权重。')
+    result.add_argument('--levare-auxiliary-scale', type=float, choices=(1., .5, .25, 0.),
+                        help='Levare v2 微调辅助任务比重。0 只训练原谱符号预测，并关闭原谱构思示范。')
     result.add_argument('--levare-preparation', choices=('auto', 'on', 'off'), default='auto',
                         help='Levare v2 局部压力与铺垫学习。自动在新训练启用，微调和续训继承。')
     result.add_argument('--levare-reprise', choices=('auto', 'on', 'motion', 'rhythm', 'full', 'paired', 'off'), default='auto',
@@ -907,7 +907,11 @@ def _train(args):
         getattr(args, 'levare_demonstrations', 'auto'), family, mode, args.finetune_scope, parent_contract)
     args.levare_auxiliary_scale = resolve_auxiliary_scale(
         getattr(args, 'levare_auxiliary_scale', None), family, mode, args.finetune_scope, parent_contract)
-    scaled_auxiliary = args.levare_auxiliary_scale != 1.
+    token_only = args.levare_auxiliary_scale == 0.
+    scaled_auxiliary = 0. < args.levare_auxiliary_scale < 1.
+    if token_only:
+        args.levare_demonstrations = 'off'
+        args.levare_preferences = None
     phrase_training = args.finetune_scope in PHRASE_SCOPES
     from . import slide_route_learning
     args.slide_route_learning = slide_route_learning.resolve(getattr(args,'slide_route_learning','auto'), parent_contract,
@@ -1084,15 +1088,17 @@ def _train(args):
     phrasing = music_options['levare_phrasing']
     preparation = resolve_preparation(getattr(args, 'levare_preparation', 'auto'), family,
                                       mode, parent_model, args.finetune_scope)
+    if token_only:
+        from .defaults import check_token_only_readers
+        check_token_only_readers(parent_model, preparation, music_options)
     if family in LEVARE_FAMILIES:
-        selection = (not (args.resume or phrase_training) or parent_model.get('levare_action_selection', False))
-        grounded = parent_model.get('levare_action_grounding', False) if phrase_training else True
+        selection = (not (args.resume or phrase_training or token_only) or parent_model.get('levare_action_selection', False))
+        grounded = parent_model.get('levare_action_grounding', False) if phrase_training or token_only else True
+        upgrade_groups = not (args.resume or token_only) and args.finetune_scope == 'all'
         parallel_sweeps = family == LEVARE_V2_FAMILY and (
-            parent_model.get('levare_parallel_sweeps', False)
-            or (not args.resume and args.finetune_scope == 'all'))
+            parent_model.get('levare_parallel_sweeps', False) or upgrade_groups)
         author_context = family == LEVARE_V2_FAMILY and (
-            parent_model.get('levare_author_context', False)
-            or (not args.resume and args.finetune_scope == 'all'))
+            parent_model.get('levare_author_context', False) or upgrade_groups)
         config = ComposerV2Config.from_dict(dict(config.to_dict(), family=family, levare_action_grounding=grounded,
             levare_action_selection=selection, levare_phrase_codes=phrase_training or parent_model.get('levare_phrase_codes', False),
             levare_parallel_sweeps=parallel_sweeps, levare_author_context=author_context, levare_preparation=preparation,
@@ -1199,9 +1205,11 @@ def _train(args):
     if phrase_training:
         options.update(free_phrase_targets=True, validate_fixed_vocabulary=True, full_sources_only=True)
     train_options=dict(options)
+    if token_only:
+        train_options['token_only'] = True
     feedback = getattr(args, 'levare_preferences', None)
     if family in LEVARE_FAMILIES:
-        if not feedback and args.resume:
+        if not feedback and args.resume and not token_only:
             feedback = parent.get('args', {}).get('levare_preferences')
         if feedback:
             args.levare_preferences = str(Path(feedback).resolve())
@@ -1267,15 +1275,19 @@ def _train(args):
             parent['training_contract'] = parent_contract
         saved_labels=parent_contract.get('hand_labels',{})
         limit=getattr(args,'hand_label_limit',None)
+        if token_only and not args.resume and limit is None:
+            limit=32
         if limit is None:
-            limit=saved_labels.get('train',{}).get('limit',hand_label_cache.DEFAULT_LIMIT)
+            limit=saved_labels.get('validation' if token_only else 'train',{}).get('limit',hand_label_cache.DEFAULT_LIMIT)
         workers=getattr(args,'hand_label_workers',None)
         if workers is None:
             workers=min(4,os.cpu_count() or 1)
-        if args.resume and (saved_labels.get('train',{}).get('limit')!=limit or
+        if args.resume and not token_only and (saved_labels.get('train',{}).get('limit')!=limit or
                             saved_labels.get('train',{}).get('revision')!=hand_label_cache.revision()):
             raise ValueError('手顺缓存版本或取样上限已变化。请使用新目录微调')
         for split,ds,cap in (('train',dataset,limit),('validation',validation,min(limit,32))):
+            if token_only and split == 'train':
+                continue
             if ds is not None:
                 emit('runtime',stage='hand_label_cache_start',split=split,limit=cap,workers=workers)
                 def progress(**stats):
@@ -1379,7 +1391,7 @@ def _train(args):
                 contract['levare']['supervision_weights'] = weight_policy
             if args.levare_demonstrations == 'off':
                 contract['levare']['demonstrations'] = 'off'
-            if scaled_auxiliary:
+            if scaled_auxiliary or token_only:
                 contract['levare']['auxiliary_scale'] = args.levare_auxiliary_scale
             if config.levare_local_norm:
                 contract['levare']['local_audio_normalization'] = 'layer_norm_v1'
@@ -1569,7 +1581,7 @@ def _train(args):
                 zero_initialization=not future_migration or args.future_configuration_policy in ('off',*AUDIO_WRITING_POLICIES))
         else:
             model.load_state_dict(parent_state,strict=True)
-    if family == LEVARE_V2_FAMILY and (not parent or group_migration or author_migration):
+    if family == LEVARE_V2_FAMILY and not token_only and (not parent or group_migration or author_migration):
         started = time.perf_counter()
         if config.levare_author_context:
             examples, starts = dataset.reader_examples(with_starts=True)
@@ -1690,10 +1702,12 @@ def _train(args):
         if config.levare_interval:
             levare_names += ('levare_interval_loss',)
     levare_totals = torch.zeros((2, len(levare_names)), device=device) if family in LEVARE_FAMILIES else None
-    levare_pending = torch.zeros_like(levare_totals) if levare_totals is not None else None
+    levare_pending = torch.zeros_like(levare_totals) if levare_totals is not None and not token_only else None
     if levare_pending is not None:
         absent = levare_pending.new_zeros(())
         present = levare_pending.new_ones(())
+    elif token_only:
+        absent = levare_totals.new_zeros(())
     pending_human = False
     phrase_signal = torch.zeros((), device=device, dtype=torch.bool) if phrase_training else None
     def supervision_audit():
@@ -1707,6 +1721,7 @@ def _train(args):
                 extra['levare_demo_probability'] = (demonstration_probability(model.levare_group.progress)
                                                     if model.levare_group.demonstrations else 0.)
                 extra['levare_auxiliary_scale'] = model.auxiliary_scale
+                extra['levare_token_only'] = token_only
                 if phrasing:
                     extra['levare_phrasing_updates'] = int(model.levare_group.phrasing.updates)
                     if 'phrasing' in music_rates:
@@ -1815,7 +1830,7 @@ def _train(args):
     began=time.perf_counter();previous=began;data_sec=0.;compute_sec=0.;seen_samples=0;seen_tokens=0
     input_tokens=0;input_slots=0
     has_geometry = args.spatial_policy != 'off'
-    has_hand = args.hand_plan_policy != 'off'
+    has_hand = args.hand_plan_policy != 'off' and not token_only
     if has_hand:
         hand_running=torch.zeros(4,device=device)
         hand_group=torch.zeros_like(hand_running)
@@ -1831,7 +1846,7 @@ def _train(args):
     gesture_pairs_seen=0
     group_metrics=torch.zeros(7+extra_metrics,device=device);group_finite=torch.ones((),device=device,dtype=torch.bool)
     group_mass=0.;group_time_mass=0.;group_component_mass=0.;group_phase_mass=0.;group_relation_mass=0.;stop=False
-    route_supervision = slide_route_learning.RouteSupervision(codec) if args.slide_route_learning != 'off' else None
+    route_supervision = slide_route_learning.RouteSupervision(codec) if args.slide_route_learning != 'off' and not token_only else None
     time_tokens=model.time_tokens.detach().cpu();phase_tokens=model.phase_targets.detach().cpu()
     if device.type=="cuda":torch.cuda.reset_peak_memory_stats(device)
     elif device.type=='xpu':torch.xpu.reset_peak_memory_stats(device)
@@ -1913,7 +1928,8 @@ def _train(args):
             token_denominator = max(1., mass) if weight_policy is not None else mass
             group_metrics[:7]+=torch.stack((metrics['token_loss']*token_denominator,
                 metrics["time_loss"]*max(1.,time_mass),metrics["component_loss"]*max(1.,component_mass),metrics["phase_loss"]*max(1.,phase_mass),
-                metrics['curve_loss']*mass,loss.detach()*budget,metrics['future_configuration_loss']*mass))
+                absent if token_only else metrics['curve_loss']*mass,loss.detach()*budget,
+                absent if token_only else metrics['future_configuration_loss']*mass))
             if has_geometry and 'slide_geometry_loss' in metrics:
                 group_metrics[7] += metrics['slide_geometry_loss'] * budget
             if scaled_auxiliary:
@@ -1955,7 +1971,7 @@ def _train(args):
                         counter = (model.levare_phrase.writer_updates if args.finetune_scope == PHRASE_WRITER
                                    else model.levare_phrase.selector_updates)
                         counter.add_(phrase_signal)
-                    if levare_totals is not None:
+                    if levare_pending is not None:
                         if train_groups and group_mass > 0:
                             model.levare_group.updates.add_(levare_pending[0, group_mass_index] > 0)
                             if preparation:
@@ -2038,13 +2054,13 @@ def _train(args):
                     **(dict(hand_plan_loss=float(hand_running[0]/hand_running[1].clamp_min(1.)),
                             hand_plan_weight=float(hand_running[1])) if has_hand else {}),
                     **(dict(hand_memory_loss=float(hand_running[2]/hand_running[3]) if hand_running[3]>0 else None,
-                            hand_memory_weight=float(hand_running[3])) if hasattr(model,'hand_memory') else {}),
-                    curve_loss=values[4]/max(1.,running_mass),objective_loss=values[5]/max(1.,running_mass+running_mechanics_mass),
+                            hand_memory_weight=float(hand_running[3])) if has_hand and hasattr(model,'hand_memory') else {}),
+                    curve_loss=None if token_only else values[4]/max(1.,running_mass),objective_loss=values[5]/max(1.,running_mass+running_mechanics_mass),
                     **({'full_strength_objective_loss':values[-1]/max(1.,running_mass+running_mechanics_mass)}
                        if scaled_auxiliary else {}),
-                    future_configuration_loss=values[6]/max(1.,running_mass),
+                    future_configuration_loss=None if token_only else values[6]/max(1.,running_mass),
                     **(dict(zip(intent_policy.METRICS, (intent_running / max(1.,running_mass)).tolist())) if has_intent else {}),
-                    **({'slide_geometry_loss':values[8]/max(1.,running_mass)} if has_geometry else {}),
+                    **({'slide_geometry_loss':values[8]/max(1.,running_mass)} if has_geometry and not token_only else {}),
                     layout_replay_keys=replay_keys,layout_replay_changed=int(values[7]),
                     gesture_pairs_seen=gesture_pairs_seen,
                     token_count=seen_tokens,
@@ -2090,6 +2106,7 @@ def _train(args):
                          validation_nonphase_time_loss=model.validation_nonphase_time_loss,
                          validation_phase_loss=model.validation_phase_loss,
                          validation_curve_loss=model.validation_curve_loss,
+                         validation_curve_mae=model.validation_curve_mae,
                          validation_curve_extremes=model.validation_curve_extremes,
                          validation_future_configuration_loss=model.validation_future_configuration_loss,
                          **getattr(model,'validation_intent_metrics',{}),

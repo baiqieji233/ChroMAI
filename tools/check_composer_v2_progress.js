@@ -86,6 +86,49 @@ assert.equal(card(levare,'Hold'),'无样本');
 assert.equal(card(levare,'多押'),'未记录');
 assert.equal(card(levare,'同向等距移动'),undefined);
 assert.match(levare.note,/分项分母不能相加/);
+const tokenOnly = view({status:'running', result:{
+  model_family:'levare_v2', effective_settings:{levare_auxiliary_scale:0,hand_plan_policy:'contact_memory_v2'},
+  composer_v2_runtime:{spatial_policy:'disk_geometry_v1',future_configuration_policy:'audio_writing_v4'},
+  composer_v2_training_metrics:{...training,objective_loss:.8,component_loss:.47,levare_demo_probability:0,
+    curve_loss:0,hand_plan_loss:0,future_configuration_loss:0,slide_geometry_loss:0,
+    levare_losses:{levare_recognition_loss:0,levare_group_loss:0,levare_preparation_loss:0}},
+  composer_v2_checkpoint_validation:{...rows[1],validation_curve_loss:.12,validation_hand_plan_loss:.23,
+    validation_curve_mae:[.43,.18],validation_curve_extremes:[.37,.15],
+    validation_future_configuration_loss:.34,validation_slide_geometry_loss:.45,validation_levare_group_loss:.56,
+    validation_pressure_mae:1.3,validation_group_choices:[2,0,7]},
+  composer_v2_hand_labels:{validation:{unique_selected:10,hits:9,built:1,no_labels:0}},
+}});
+assert.match(card(tokenOnly,'辅助任务比重'),/0 倍.*仅主任务/);
+assert.equal(card(tokenOnly,'盘面走势预测'),'Slide 轨迹与前文走势');
+assert.equal(card(tokenOnly,'编排构思预测'),'全曲构思与配置组');
+assert.match(card(tokenOnly,'局部写法预测'),/不计算写法损失/);
+assert.ok(tokenOnly.cards.some(([title])=>title==='盘面走势验证'));
+assert.equal(card(tokenOnly,'反向传播总目标'),'0.8000');
+assert.equal(tokenOnly.slideSteps.length,0);
+assert.equal(card(tokenOnly,'配置 token loss（同一累计范围）'),'0.4700');
+for (const key of ['训练写法 loss','训练动作 loss','曲线训练 loss','Slide 轨迹训练 loss（累计）',
+                   '动作辨认损失','配置组总损失','铺垫写法选择损失','按原比重计算的总目标（仅对照）'])
+  assert.equal(card(tokenOnly,key),undefined,key);
+assert.equal(card(tokenOnly,'曲线验证 loss'),'0.1200');
+assert.equal(card(tokenOnly,'出音频率平均误差（次/秒）'),'0.4300');
+assert.equal(card(tokenOnly,'同拍额外物量平均误差（个/秒）'),'0.1800');
+assert.equal(card(tokenOnly,'密段平均误差（组/秒）'),'0.3700');
+const curveEpoch={...lastEpoch,validation_curve_loss:.22,validation_curve_mae:[.5,.4],validation_curve_extremes:[.3,.2]};
+for (const [step, loss, error] of [[2000,'0.2200','0.5000'],[4000,'0.1200','未记录']]) {
+  // Older intermediate checks omit MAE. Never combine them with an older epoch's MAE.
+  const result=view({status:'running',result:{composer_v2_epoch_metrics:curveEpoch,
+    composer_v2_checkpoint_validation:{...rows[1],optimizer_steps:step,validation_curve_loss:.12}}});
+  assert.equal(card(result,'曲线验证 loss'),loss);
+  assert.equal(card(result,'出音频率平均误差（次/秒）'),error);
+  assert.equal(card(result,'密段平均误差（组/秒）'),step>curveEpoch.optimizer_steps?undefined:'0.3000');
+}
+assert.equal(card(tokenOnly,'验证动作 loss'),'0.2300');
+assert.equal(card(tokenOnly,'验证写法 loss'),'0.3400');
+assert.equal(card(tokenOnly,'Slide 轨迹验证 loss'),'0.4500');
+assert.equal(card(tokenOnly,'验证配置组损失'),'0.5600');
+assert.equal(card(tokenOnly,'验证压力误差（加权音符 / 秒）'),'1.3000');
+assert.equal(card(tokenOnly,'验证时各候选位首选次数（不采样）'),'2 / 0 / 7');
+assert.equal(card(tokenOnly,'已有缓存 / 本次新建'),'9 / 1');
 const multi = view({status:'completed', result:{
   model_family:'levare_v2', composer_v2_stage:'training',
   composer_v2_checkpoint_validation:{...rows[1],
@@ -162,14 +205,22 @@ const form = {element:key=>fields[key],currentTrainingMode:()=> 'fresh',markActi
   updateTrainingControls(){},invalidateTrainingSourcePreview(){},saveSettings(){},window:{},
   currentModelFamily:()=> 'levare_v2',composerFamilyLabel:()=> 'Levare v2'};
 const uiTraining = source.slice(0,source.indexOf('function assertV2AutoQualitySources('));
+const html=fs.readFileSync(path.join(__dirname,'../src/maichart/webui/static/index.html'),'utf8');
+const scaleOptions=html.match(/<select id="v2TrainLevareAuxiliaryScale">([\s\S]*?)<\/select>/)[1];
+assert.match(scaleOptions,/<option value="1" selected>/);
+assert.match(scaleOptions,/<option value="0">0 倍（仅主任务）/);
 const trainInputs = {'#v2TrainLevareDemonstrations':'off','#v2TrainLevareAuxiliaryScale':'0.25'};
-function readTraining(family,mode,disabled=false) {
-  return vm.runInNewContext(uiTraining+'\ncomposerV2TrainingPayload()', {
+function trainingContext(family,mode,disabled=false,contract={}) {
+  return {
     currentModelFamily:()=>family, currentTrainingMode:()=>mode,
+    checkpointInspection:{key:'check',data:{valid:true,training_contract:contract}},currentCheckpointKey:()=>'check',
     trainingSourcePaths:()=>({}),selectedTrainingManifests:()=>[],
     checkedOrDefault:(_,fallback)=>fallback,element:()=>({disabled}),
     valueOrDefault:(id,fallback)=>trainInputs[id]??fallback,
-  });
+  };
+}
+function readTraining(...args) {
+  return vm.runInNewContext(uiTraining+'\ncomposerV2TrainingPayload()', trainingContext(...args));
 }
 const fine = readTraining('levare_v2','finetune');
 assert.equal(fine.levare_demonstrations,'off');
@@ -179,6 +230,76 @@ for (const other of [readTraining('levare_v2','fresh'),readTraining('levare_v2',
                      readTraining('chart_composer_v2','finetune')]) {
   assert.ok(!('levare_demonstrations' in other) && !('levare_auxiliary_scale' in other));
 }
+Object.assign(trainInputs,{'#v2TrainLevareDemonstrations':'auto','#v2TrainLevareAuxiliaryScale':'0',
+  '#levarePreferencesPath':'previous.jsonl'});
+for (const scope of ['auto','all','music_reading']) {
+  trainInputs['#v2TrainFinetuneScope']=scope;
+  const context=trainingContext('levare_v2','finetune');
+  context.selectedTrainingManifests=()=>['a','b'];
+  context.mechanicsTrainingSources=()=>['b'];
+  context.datasetWorkspaceState={autoQualityExcluded:new Set()};
+  const inputs=vm.runInNewContext(uiTraining+'\ncomposerV2TrainingPayload()',context);
+  assert.equal(inputs.levare_auxiliary_scale,'0');
+  assert.equal(inputs.levare_demonstrations,'off');
+  assert.ok(!('levare_preferences' in inputs));
+  assert.equal(inputs.mechanics_manifests.join(','),'b');
+  const check=vm.runInNewContext(uiTraining+extract('assertV2AutoQualitySources','composerV2GenerationPayload')+
+    '\nassertV2AutoQualitySources',{...context,handPlanEnabled:()=>false});
+  assert.throws(()=>check(inputs,{levare_v2_auxiliary_scale:true}),/不支持辅助任务比重 0 倍/);
+  check(inputs,{levare_v2_token_only:true,composer_v2_hand_plan:true});
+}
+const inherited=readTraining('levare_v2','resume',true,{levare:{auxiliary_scale:0,demonstrations:'off'}});
+for (const key of ['levare_preferences','levare_auxiliary_scale','levare_demonstrations'])
+  assert.ok(!(key in inherited));
+trainInputs['#v2TrainFinetuneScope']='levare_selection';
+for (const other of [readTraining('levare_v2','finetune'),readTraining('levare_v2','fresh'),
+    readTraining('levare_v2','resume',true),readTraining('levare_v1','finetune')]) {
+  assert.ok(!('levare_demonstrations' in other) && !('levare_auxiliary_scale' in other));
+  assert.equal(other.levare_preferences,'previous.jsonl');
+}
+trainInputs['#v2TrainFinetuneScope']='all';
+trainInputs['#v2TrainLevareAuxiliaryScale']='0.5';
+assert.equal(readTraining('levare_v2','finetune').levare_preferences,'previous.jsonl');
+assert.equal(readTraining('levare_v2','finetune').levare_demonstrations,'auto');
+const controls = {};
+for (const id of ['levareAuxiliaryScaleField','levareDemonstrationsField','v2TrainLevareAuxiliaryScale',
+    'v2TrainLevareDemonstrations','levarePreferencesPath','levarePreferencesFile','levarePreferencesHelp'])
+  controls['#'+id]={dataset:{},querySelector:()=>({}),value:trainInputs['#'+id]};
+const controlContext = {...trainingContext('levare_v2','finetune'),
+  element:id=>controls[id],valueOrDefault:(id,defaultValue)=>controls[id]?.value??defaultValue};
+const updateFields = vm.runInNewContext(uiTraining+extract('updateLevareAuxiliaryControls','updateTrainingControls')+
+  extract('applyComposerV2Inspection','trainingMetricNumber')+
+  '\n()=>{if(currentTrainingMode()==="resume")applyComposerV2Inspection(checkpointInspection.data);updateLevareAuxiliaryControls();}',
+  controlContext);
+const scaleControl=controls['#v2TrainLevareAuxiliaryScale'];
+scaleControl.value='0';
+updateFields();
+assert.equal(scaleControl.disabled,false);
+assert.equal(controls['#levareDemonstrationsField'].hidden,true);
+assert.equal(controls['#v2TrainLevareDemonstrations'].disabled,true);
+assert.equal(controls['#levarePreferencesFile'].disabled,true);
+assert.equal(controls['#levarePreferencesPath'].disabled,true);
+scaleControl.value='0.5';
+updateFields();
+assert.equal(controls['#levareDemonstrationsField'].hidden,false);
+assert.equal(controls['#v2TrainLevareDemonstrations'].disabled,false);
+assert.equal(controls['#levarePreferencesFile'].disabled,false);
+assert.equal(controls['#levarePreferencesPath'].disabled,false);
+assert.equal(controls['#levarePreferencesPath'].value,'previous.jsonl');
+controlContext.currentTrainingMode=()=> 'resume';
+controlContext.checkpointInspection.data.training_contract={levare:{auxiliary_scale:0,demonstrations:'off'}};
+updateFields();
+assert.equal(scaleControl.value,'0');
+assert.equal(scaleControl.disabled,true);
+assert.equal(controls['#levareAuxiliaryScaleField'].hidden,false);
+assert.equal(controls['#levarePreferencesPath'].disabled,true);
+controlContext.checkpointInspection.data.training_contract={};
+updateFields();
+assert.equal(scaleControl.value,'1');
+assert.equal(controls['#levarePreferencesPath'].disabled,false);
+controlContext.currentTrainingMode=()=> 'fresh';
+updateFields();
+assert.equal(controls['#levareAuxiliaryScaleField'].hidden,true);
 const setup = source.slice(source.indexOf('const recommendedLearning ='),source.indexOf('function migrateComposerV2ReleaseDefaults'))+
   extract('applyControlMap','applyAutoQualityPreset')+
   source.slice(source.indexOf('const V2_TRAIN_SMOKE_PLAN'),source.indexOf('function applyV2GenPreset'));

@@ -58,7 +58,7 @@
   function trainingResourcePayload(mode) {
     const settings = composerV2TrainingPayload();
     const keys = ["device", "precision", "batch_size", "training_window_events", "refresh_events", "activation_checkpointing", "decoder_flash_attention",
-      "prepare_device", "cuda_memory_budget_gb", "finetune_scope", "levare_preferences"];
+      "prepare_device", "cuda_memory_budget_gb", "finetune_scope", "levare_preferences", "levare_auxiliary_scale"];
     if (mode === "fresh") keys.push("d_model", "layers", "nhead", "dim_feedforward", "audio_layers", "song_layers",
       "ticks_per_beat", "max_tokens", "window_beats", "history_beats", "future_beats", "audio_backend");
     if (mode === "finetune") keys.push("audio_layers");
@@ -295,6 +295,7 @@
     const sources = typeof selectedDatasetItems === "function" ? selectedDatasetItems() : [];
     const modeLabel = {fresh: "从头训练", resume: "从断点继续训练", finetune: "已有模型加强训练"}[mode];
     const selectedFamily = value("modelFamily");
+    const auxiliary = selectedFamily === 'levare_v2' ? levareAuxiliaryState() : {};
     const limits = Number(value(usesComposerV2Controls(selectedFamily)?'v2TrainMaxSteps':'maxSteps', 0));
     const formFamily = ["song_form_v1", "song_form_v2"].includes(selectedFamily);
     const streamFamily = selectedFamily === "chart_stream_v1";
@@ -333,20 +334,22 @@
     if(usesComposerV2Controls(selectedFamily))list("trainingRunSummary",[
       `起点：${modeLabel}${mode!=="fresh"?` · ${value("trainingCheckpointPath").trim()||"尚未选择 checkpoint"}`:""}`,
       sources.length?`素材：${sources.map(item=>item.name||item.path).join("、")}`:`素材：${value("manifestPath").trim()||"尚未准备"}`,
-      mode==='resume' ? '音乐与写法联动、局部写法及微调范围均继承 checkpoint。'
+      auxiliary.tokenOnly ? '仅学习时间和配置。保留模型自己的预测，关闭原谱构思示范，跳过仅练动作的谱面和真人候选对照。'
+        : mode==='resume' ? '音乐与写法联动、局部写法及微调范围均继承 checkpoint。'
         : `音乐与写法联动：${nameOf('v2TrainMusicalRelationPolicy')}${value('v2TrainMusicalRelationPolicy')==='off'?'':` · 强化上限 ${value('v2TrainMusicalRelationFraction')}`}；局部写法学习：${nameOf('v2TrainFutureConfigurationPolicy')}${value('v2TrainFutureConfigurationPolicy')==='off'?'':` · 学习权重 ${value('v2TrainFutureConfigurationWeight')}`}`,
       ...(mode==='finetune' ? [`微调范围：${nameOf('v2TrainFinetuneScope')}`] : []),
-      ...(selectedFamily === 'levare_v2' ? ['编排构思 · 配置组联合学习',
-                                           ...(mode === 'finetune' && !document.getElementById('v2TrainLevareDemonstrations')?.disabled
-                                              ? [`原谱构思示范 · ${nameOf('v2TrainLevareDemonstrations')}`,
-                                                 `辅助任务比重 · ${nameOf('v2TrainLevareAuxiliaryScale')}`] : []),
+      ...(selectedFamily === 'levare_v2' ? [auxiliary.tokenOnly ? '编排构思 · 保留配置组预测' : '编排构思 · 配置组联合学习',
+                                           ...(auxiliary.visible ? [`辅助任务比重 · ${nameOf('v2TrainLevareAuxiliaryScale')}${mode === 'resume' ? '（沿用检查点）' : ''}`] : []),
+                                           ...(auxiliary.editable && !auxiliary.tokenOnly
+                                              ? [`原谱构思示范 · ${nameOf('v2TrainLevareDemonstrations')}`] : []),
                                            `局部压力与铺垫 · ${nameOf('v2TrainLevarePreparation')}`,
                                            `采音与动作衔接 · ${nameOf('v2TrainLevarePhrasing')}`,
                                            `乐句呼应 · ${nameOf('v2TrainLevareReprise')}`]
         : selectedFamily === 'levare_v1' ? ['编排构思 · 集成全曲构思']
         : value('v2TrainIntentPolicy')==='phrase_intent_v1' ? ['编排构思学习 · 启用（实验）'] : []),
-      `曲线 · ${nameOf('v2TrainIntensityCurve')}。星轨 · ${nameOf('v2TrainSlideRouteLearning')}`,
-      ...(handPlanEnabled() ? [`手顺学习 · ${handPolicyNames[effectiveHandPolicy()]}`] : []),
+      auxiliary.tokenOnly ? '星轨额外监督已关闭，星轨音符仍参与主任务。'
+        : `曲线 · ${nameOf('v2TrainIntensityCurve')}。星轨 · ${nameOf('v2TrainSlideRouteLearning')}`,
+      ...(handPlanEnabled() ? [`${auxiliary.tokenOnly ? '手顺预测' : '手顺学习'} · ${handPolicyNames[effectiveHandPolicy()]}`] : []),
       ...(selectedFamily === 'chart_composer_v2' ? [`前文纠错训练 · ${nameOf('v2TrainTimingRecovery')}`] : []),
       ...(value('v2TrainTrainingWindowEvents') ? [`每个训练片段最多 ${value('v2TrainTrainingWindowEvents')} 组目标事件`] : []),
       `总目标 ${value("v2TrainEpochs")} 轮 · 批大小 ${value("v2TrainBatchSize")} × 累积 ${value("v2TrainGradAccumulation")}（单步等效 ${Number(value("v2TrainBatchSize"))*Number(value("v2TrainGradAccumulation"))}） · 精度 ${nameOf("v2TrainPrecision")}`,

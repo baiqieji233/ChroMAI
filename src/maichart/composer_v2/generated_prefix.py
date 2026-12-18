@@ -156,6 +156,8 @@ def item(dataset, view, song_id, begin, end, *, prepare_intent=True):
     out = dataset.build_stream(view.song, view.known, view.known[-1].beat,
                                target=original.points[begin:end], training=True, reference_start=None)
     out['curve_teacher_allowed'] = False
+    if getattr(dataset, 'token_only', False):
+        return out
     if getattr(dataset,'hand_plan_policy','off')!='off':
         from .hand_plan import add_item
         # The substituted history can assign different hands before this seam.

@@ -772,7 +772,7 @@ class LevareDataset(StreamDataset):
 
     def __getitem__(self, index):
         output = super().__getitem__(index)
-        if self.score_only:
+        if self.score_only or getattr(self, 'token_only', False):
             # Validation consumes the normal writer and observed group labels.
             # It never runs the teacher, infill exercise or preference pairs.
             return output

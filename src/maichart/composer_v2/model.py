@@ -1156,7 +1156,7 @@ class ComposerV2(nn.Module):
             future['intent_plan'] = cache['intent_plan']
         return {'logits':logits,**future,
                 **({'curve_rates':cache['curve_rates']} if 'curve_rates' in cache else {})}
-    def loss(self,output,batch,*,return_token_term=False):
+    def loss(self,output,batch,*,return_token_term=False,token_only=False):
         logits=output['logits'].float();labels=batch['labels'];active=labels.ne(-100)
         weights=batch.get('token_weights',active.float()).float()*active
         weights=weights*batch.get('sample_weight',weights.new_ones(weights.size(0)))[:,None]
@@ -1174,6 +1174,13 @@ class ComposerV2(nn.Module):
         timing=self.time_tokens.index_select(0,indices.flatten()).reshape_as(labels)&active
         def mean(mask):
             w=weights*mask;return (costs*w).sum()/w.sum().clamp_min(1)
+        if token_only:
+            # Return before constructing any auxiliary graph. An unused head
+            # must have grad=None, otherwise AdamW can still decay its weights.
+            return loss, dict(loss=loss.detach(), token_loss=loss.detach(),
+                time_loss=mean(timing).detach(), component_loss=mean(active&~timing).detach(),
+                phase_loss=mean(self.phase_targets.index_select(0,indices.flatten()).reshape_as(labels)&active).detach(),
+                token_count=active.sum().detach())
         auxiliary=loss.new_zeros(())
         if 'curve_rates' in output:
             from .intensity import curve_loss,AUX_WEIGHT

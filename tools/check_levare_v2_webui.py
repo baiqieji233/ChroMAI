@@ -1,7 +1,9 @@
 """Check workbench dispatch, resource estimates and strict-inner options without running a job."""
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from maichart.composer_v2 import generate, train
@@ -12,7 +14,6 @@ from maichart.webui import generation_queue
 
 
 def check_progress():
-    import json
     from maichart.webui.server import TaskState, _update_composer_progress
     task = TaskState("check", "composer_v2_train")
     for phase, label in [("epoch_complete", "等待保存"), ("saving", "正在保存"), ("checkpoint", "已保存")]:
@@ -27,6 +28,60 @@ def check_progress():
             row = dict(index=i, status="completed", strict_inner=dict(mode="report", **strict))
             batch_generate._record(report, row, None)
     assert report["strict_inner"] == dict(mode="report", checked=2, failed=1, confirmed=1, uncertain=4)
+
+
+def check_token_only(root, settings, inspection, parent, handler, runtime):
+    from maichart.webui import server
+    from maichart.webui.training_source_preview import inspect_training_sources
+
+    manifest = Path(settings["manifest"])
+    chart, audio = root / "maidata.txt", root / "track.mp3"
+    chart.touch()
+    audio.touch()
+    roles = [str(root / "actions.json")]
+    manifest.write_text(json.dumps(dict(schema="maichart-training-manifest-v1", mechanics_manifests=roles,
+        songs=[dict(maidata_path=str(chart), audio_path=str(audio), difficulties=[
+            dict(difficulty_index=5, level="13", learning_role="mechanics"),
+            dict(difficulty_index=6, level="13")])])), encoding="utf8")
+    base = dict(settings, init_checkpoint=str(parent), checkpoint_dir=str(root / "zero"), mode="finetune",
+                levare_preferences=str(root / "removed.jsonl"), levare_auxiliary_scale="0")
+    for scope in ("all", "music_reading"):
+        for mode in ("finetune", "resume"):
+            payload = dict(base, mode=mode)
+            if mode == "resume":
+                inspection["training_contract"] = dict(finetune_scope=scope,
+                    levare=dict(auxiliary_scale=0., demonstrations="off"))
+                del payload["levare_auxiliary_scale"]
+            else:
+                inspection["training_contract"] = {}
+                payload["finetune_scope"] = scope
+            api.start_train(handler, payload, runtime=runtime)
+            task, command = runtime._run_subprocess_task.call_args.args[:2]
+            cli = train.parser().parse_args(command[2:])
+            effective = task.result["effective_settings"]
+            assert cli.levare_auxiliary_scale == effective["levare_auxiliary_scale"] == 0
+            assert cli.levare_demonstrations == effective["levare_demonstrations"] == "off"
+            assert cli.levare_preferences is None and "levare_preferences" not in effective
+            assert effective["finetune_scope"] == scope
+            assert effective["skipped_mechanics_manifests"] == roles
+            assert effective["hand_plan_policy"] == "contact_memory_v2"
+            assert effective["levare_preparation"] == "on"
+            api.estimate_resources(handler, dict(payload, model_config=inspection["model_config"],
+                vocab_size=inspection["vocab_size"], training_contract=inspection["training_contract"],
+                prepare_device="cpu"))
+            memory = handler._json_response.call_args.args[0]["memory"]
+            assert not memory["levare_edit_peak"] and not memory["levare_preference_peak"]
+            *_, preview = inspect_training_sources(dict(payload, training_source_preview=payload), server)
+            assert [item["slot"] for item in preview["included"]] == [6]
+            assert [(item["slot"], item["reason"]) for item in preview["held_out"]] == [(5, "mechanics_skipped")]
+    with TestCase().assertRaisesRegex(ValueError, "断点续训须沿用检查点的辅助任务比重"):
+        api.start_train(handler, dict(base, mode="resume", levare_auxiliary_scale=1), runtime=runtime)
+    inspection["training_contract"] = {}
+    for overrides in [dict(mode="fresh"), dict(finetune_scope="levare_selection"), dict(mode="resume")]:
+        with TestCase().assertRaisesRegex(ValueError, "辅助任务比重"):
+            api.start_train(handler, dict(base, **overrides), runtime=runtime)
+    with TestCase().assertRaisesRegex(ValueError, "真人候选对照文件"):
+        api.start_train(handler, dict(base, levare_auxiliary_scale=.5), runtime=runtime)
 
 
 def check(root):
@@ -123,6 +178,7 @@ def check(root):
             task, command = runtime._run_subprocess_task.call_args.args[:2]
             assert "--validation-every-saves" not in command
             assert task.result["effective_settings"]["validation_every_saves"] == (1 if stored is None else stored)
+        check_token_only(root, settings, inspection, parent, handler, runtime)
         options = dict(model_family="levare_v2", audio=str(source), checkpoint=str(parent))
         songs = [dict(id=mode, settings=dict(options, strict_inner=mode)) for mode in (*modes, "invalid")]
         rows, commands = generation_queue._prepare(dict(songs=songs), runtime)

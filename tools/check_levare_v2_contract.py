@@ -30,6 +30,112 @@ def fixture(root, *, holdout=False):
     return manifest
 
 
+def check_token_only(root, run, source, checked):
+    """Exercise the real optimizer, validation and checkpoint paths on a trained v2."""
+    import torch
+    from maichart.composer_v2.checkpoint import inspect_payload, read
+    from maichart.composer_v2.training_output import weight_names
+    from maichart.levare.groups import ConfigurationGroups
+    from maichart.levare.model import Levare
+
+    family = 'levare_v2'
+    last, _, inference = weight_names(family)
+    parent = read(source)
+    counters = ('levare_group_updates', 'levare_preparation_updates', 'levare_phrasing_updates')
+    original_loss, original_group = Levare.loss, ConfigurationGroups.forward
+    observed = []
+
+    def check_group(model, batch, plan, *, learn=False):
+        if model.training:
+            assert not learn and not model.demonstrations
+        return original_group(model, batch, plan, learn=learn)
+
+    def check_loss(model, output, batch):
+        loss, metrics = original_loss(model, output, batch)
+        if model.training:
+            assert model.auxiliary_scale == 0. and set(output) == {'logits'}
+            assert not {'levare_plan_actions', 'levare_section_target', 'levare_edit_example',
+                        'levare_preferences', 'levare_prep_target', 'levare_pulse_target',
+                        'curve_counts', 'levare_material_ids', 'levare_group_weight',
+                        'route_positions', 'gesture_positions'} & batch.keys()
+            # Recompute the weighted CE independently, including its gradient.
+            # Some windows already have their ignored positions removed from logits.
+            active = batch['labels'] != -100
+            weights = (batch['token_weights'] * batch['sample_weight'][:, None])[active]
+            logits = output['logits']
+            scores = logits[active] if logits.ndim == 3 else logits
+            costs = -scores.float().log_softmax(-1).gather(1, batch['labels'][active].unsqueeze(1)).squeeze(1)
+            expected = (costs * weights).sum() / weights.sum().clamp_min(1.)
+            torch.testing.assert_close(loss, expected)
+            torch.testing.assert_close(torch.autograd.grad(loss, logits, retain_graph=True)[0],
+                                       torch.autograd.grad(expected, logits)[0])
+            observed.append(float(weights.sum()))
+        return loss, metrics
+
+    first, resumed = root / 'token_only', root / 'resume_token_only'
+    initialize = ('--init-checkpoint', str(source), '--levare-auxiliary-scale', '0')
+    with patch.object(Levare, 'loss', check_loss), patch.object(ConfigurationGroups, 'forward', check_group):
+        for step, path, args in (
+            (1, first, initialize),
+            (2, resumed, ('--resume', str(first / last))),
+        ):
+            observed.clear()
+            run(family, path, *checked, *args, '--max-steps', str(step))
+            payload = read(path / last)
+            assert inspect_payload(payload)['can_resume']
+            contract = payload['training_contract']['levare']
+            assert contract['auxiliary_scale'] == 0. and contract['demonstrations'] == 'off'
+            assert set(payload['training_contract']['hand_labels']) == {'validation'}
+            point = next(row for row in run.progress if row['stage'] == 'training')
+            assert point['optimizer_steps'] == step and point['objective_loss'] == point['loss'] > 0.
+            assert observed and abs(sum(observed) - point['token_weight_sum']) < 1.e-4
+            assert all(point.get(name) is None for name in ('full_strength_objective_loss', 'curve_loss',
+                       'future_configuration_loss', 'slide_geometry_loss', 'hand_plan_loss', 'hand_memory_loss'))
+            for audit in (point, payload['supervision_audit']):
+                assert audit['levare_auxiliary_scale'] == audit['levare_demo_probability'] == 0.
+                assert audit['levare_token_only'] is True
+                assert audit['levare_losses'] == {}
+                for name in counters:
+                    assert audit[name] == parent['supervision_audit'][name] > 0
+            # The predicted groups still inform the writer. AdamW must leave
+            # the unused sound readout alone, including its weight decay.
+            weights = payload['model_state_dict']
+            original = parent['model_state_dict']
+            assert torch.equal(weights['levare_sound_readout.weight'], original['levare_sound_readout.weight'])
+            for name in ('output_bias', 'levare_group.write.weight'):
+                assert not torch.equal(weights[name], original[name]), name
+            validation = next(row for row in run.progress if row.get('validation_loss') is not None)
+            assert validation['optimizer_steps'] == step and validation['validation_phrasing']['attack']
+            assert validation['validation_pressure_mae'] is not None
+            for name in ('component', 'time', 'curve', 'future_configuration', 'slide_geometry',
+                         'hand_plan', 'hand_memory', 'levare_group', 'levare_recognition'):
+                assert validation['validation_' + name + '_loss'] > 0., name
+
+    run(family, root / 'uninterrupted', *checked, *initialize, '--max-steps', '2')
+    uninterrupted = read(root / 'uninterrupted' / last)['model_state_dict']
+    for name, value in uninterrupted.items():
+        torch.testing.assert_close(weights[name], value, rtol=0, atol=0)
+
+    # Changing the objective requires a new fine-tune.
+    with contextlib.redirect_stdout(io.StringIO()):
+        try:
+            run(family, root / 'wrong_scale', *checked, '--resume', str(first / last),
+                '--levare-auxiliary-scale', '.5', '--max-steps', '2')
+        except ValueError as exc:
+            assert '辅助任务比重' in str(exc)
+        else:
+            raise AssertionError('resume silently changed the token-only objective')
+
+    restored = root / 'restore_auxiliary'
+    run(family, restored, *checked, '--init-checkpoint', str(resumed / inference),
+        '--levare-auxiliary-scale', '.5', '--max-steps', '1')
+    audit = read(restored / last)['supervision_audit']
+    assert audit['levare_auxiliary_scale'] == audit['levare_demo_probability'] == .5
+    assert audit['levare_losses']['levare_plan_loss'] > 0. and audit['levare_losses']['levare_group_loss'] > 0.
+    for name in counters:
+        assert audit[name] == parent['supervision_audit'][name] + 1
+
+
 def check(root):
     import torch
     from maichart.composer_v2.checkpoint import inspect_payload, read, save, schema_for
@@ -144,6 +250,22 @@ def check(root):
     assert inspect_payload(prior)['can_generate']
     legacy = root/'older_v2.pt'
     save(legacy, prior)
+    # A token-only run must not start the reader's separate labelled
+    # optimizer or introduce new, untrained branches into old checkpoints.
+    for base, flag, error in ((parent, (), '首次升级'), (legacy, ('--levare-preparation', 'on'), '首次训练')):
+        try:
+            run(v2, root/'unsupported', '--init-checkpoint', str(base),
+                '--levare-auxiliary-scale', '0', '--max-steps', '1', *flag)
+        except ValueError as exc:
+            assert error in str(exc), exc
+        else:
+            raise AssertionError('Allowed a supervised upgrade with all auxiliary training disabled')
+    with patch('maichart.levare.group_data.LevareV2Dataset.reader_examples', side_effect=AssertionError):
+        run(v2, root/'legacy_tokens', '--init-checkpoint', str(legacy),
+            '--levare-auxiliary-scale', '0', '--max-steps', '1')
+    preserved = read(root/'legacy_tokens'/last.name)
+    assert inspect_payload(preserved)['can_resume']
+    assert preserved['model_state_dict'].keys() == original.keys()
     upgrade = root/'upgrade_v2'
     run(v2, upgrade, '--init-checkpoint', str(legacy), '--lr', '0.000005', '--max-steps', '1')
     upgraded = read(upgrade / last.name)
@@ -351,6 +473,7 @@ def check(root):
     run(v2, root/'resume_no_demos', *checked, '--resume', str(opted_out / last.name), '--max-steps', '2')
     assert read(root/'resume_no_demos'/last.name)['training_contract']['levare']['demonstrations'] == 'off'
     assert read(root/'resume_no_demos'/last.name)['training_contract']['levare']['auxiliary_scale'] == .25
+    check_token_only(root, run, echo / inference.name, checked)
     # Old jobs had neither field. Never switch them to a new objective on resume.
     previous_contract = read(fresh / last.name)
     previous_contract['training_contract']['levare'].pop('supervision_weights')
@@ -384,7 +507,7 @@ def check(root):
     assert actual['training_contract']['validation_every_saves'] == 2
     for key, value in b['model_state_dict'].items():
         torch.testing.assert_close(value, actual['model_state_dict'][key], rtol=0, atol=0)
-    print('PASS: Levare v2 fresh, v1 migration, inference, resume and group validation on CPU')
+    print('PASS: Levare v2 fresh, v1 migration, inference, token-only fine-tuning, resume and group validation on CPU')
 
 
 if __name__ == '__main__':

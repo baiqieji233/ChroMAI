@@ -27,6 +27,7 @@ from maichart.composer_v2.defaults import (
     MUSICAL_CONTEXT_CHOICES, MUSICAL_CONTEXT_PROBABILITY, MUSICAL_RELATION_CHOICES,
     MUSICAL_RELATION_FRACTION, TRAIN_DEFAULTS, resolve_auxiliary_policy,
     resolve_finetune_scope, resolve_musical_context, resolve_levare_options, resolve_preparation, music_learning_options,
+    check_token_only_readers,
 )
 
 def inspection(path):
@@ -256,7 +257,8 @@ def _estimate_model(payload, mode):
     scope = 'all'
     backbone = {}
     if mode != 'generate':
-        if family in LEVARE_FAMILIES and mode != 'resume':
+        token_only = _preview_token_only(payload, family, mode, payload.get('training_contract') or {})
+        if family in LEVARE_FAMILIES and mode != 'resume' and not token_only:
             config = replace(config, levare_action_grounding=True, levare_action_selection=True)
         hand = hand_plan.resolve(payload.get('hand_plan_policy','auto'), saved=saved, resume=mode=='resume')
         config = replace(config, hand_plan_policy=hand)
@@ -268,12 +270,15 @@ def _estimate_model(payload, mode):
             intent_policy=intent, previous_intent=config.intent_policy, family=family)
         if scope == 'levare_selection' and not (saved or {}).get('levare_action_grounding'):
             raise ValueError('仅训练选择器需要已有动作编码的 Levare 检查点')
-        if family == LEVARE_V2_FAMILY and mode != 'resume' and scope == 'all':
+        if family == LEVARE_V2_FAMILY and mode != 'resume' and scope == 'all' and not token_only:
             config = replace(config, levare_parallel_sweeps=True, levare_author_context=True,
                              levare_local_norm=mode == 'fresh' or config.levare_local_norm)
         config = replace(config, levare_preparation=resolve_preparation(
             payload.get('levare_preparation', 'auto'), family, mode, saved, scope))
-        config = replace(config, **music_learning_options(payload, family, mode, saved, scope))
+        music = music_learning_options(payload, family, mode, saved, scope)
+        if token_only:
+            check_token_only_readers(saved, config.levare_preparation, music)
+        config = replace(config, **music)
         if scope in PHRASE_SCOPES and saved is not None:
             config = replace(ComposerV2Config.from_dict(saved), levare_phrase_codes=True)
         backbone = intent_policy.fixed_backbone_options(payload, saved=saved, scope=scope, resume=mode == 'resume')
@@ -341,6 +346,15 @@ def estimate_parameters(handler, payload):
     return handler._json_response(dict(parameter_count=parameters, vocab_size=vocab_size))
 
 
+def _preview_token_only(settings, family, mode, contract):
+    if family != LEVARE_V2_FAMILY:
+        return False
+    from maichart.levare.family import resolve_auxiliary_scale
+    scope = contract.get('finetune_scope', 'all') if mode == 'resume' else settings.get('finetune_scope', 'auto')
+    return resolve_auxiliary_scale(settings.get('levare_auxiliary_scale'), family, mode,
+                                   'all' if scope == 'auto' else scope, contract) == 0.
+
+
 def estimate_resources(handler, payload):
     from maichart.composer_v2.acceleration import AUDIO_DEVICES
     from maichart.composer_v2.inference_runtime import INFERENCE_BACKENDS
@@ -364,11 +378,13 @@ def estimate_resources(handler, payload):
         device = _choice(payload, 'device', 'auto', ('auto', 'cpu', 'cuda', 'xpu'))
         precision = _choice(payload, 'precision', 'auto', ('auto', 'bf16', 'fp16', 'fp32'))
         refresh_events = _integer(payload, 'refresh_events', config.refresh_events, minimum=1)
+        token_only = _preview_token_only(payload, config.family, mode, contract)
         requested = dict(
             requested_device=contract.get('device_type', device) if device == 'auto' else device,
             train_encoders=(contract.get('finetune_scope') if mode == 'resume' else payload.get('finetune_scope')) in (None, 'auto', 'all'),
-            preference_training=bool(payload.get('levare_preferences') or
-                                     (contract.get('levare') or {}).get('preference_identity')),
+            token_only=token_only,
+            preference_training=not token_only and bool(payload.get('levare_preferences') or
+                                                       (contract.get('levare') or {}).get('preference_identity')),
             requested_precision=contract.get('precision', precision) if precision == 'auto' else precision,
             batch=_integer(payload, 'batch_size', contract.get('batch_size', TRAIN_DEFAULTS['batch_size']), minimum=1),
             training_window_events=_integer(payload, 'training_window_events',
@@ -461,17 +477,6 @@ def start_train(handler,payload,*,runtime):
     payload = resolve_levare_options(payload, family, mode)
     if payload.get('activation_checkpointing') == 'auxiliary' and family not in LEVARE_FAMILIES:
         raise ValueError('仅重算额外写谱只适用于 Levare')
-    preferences = payload.get("levare_preferences")
-    if preferences is not None and not isinstance(preferences, str):
-        raise ValueError("真人候选对照文件路径必须是文本")
-    if preferences and preferences.strip():
-        if family not in LEVARE_FAMILIES:
-            raise ValueError("真人候选对照训练需要 Levare")
-        preferences = _path(preferences.strip(), "真人候选对照文件", exists=True)
-        if not preferences.is_file() or preferences.suffix.lower() not in {".json", ".jsonl"}:
-            raise ValueError("请选择 JSON 或 JSONL 真人候选对照文件")
-    else:
-        preferences = None
     parent=None
     scoped_resume=None
     if mode!="fresh":
@@ -521,6 +526,20 @@ def start_train(handler,payload,*,runtime):
                                             family, mode, scope, parent_contract)
     auxiliary_scale = resolve_auxiliary_scale(payload.get('levare_auxiliary_scale'),
                                               family, mode, scope, parent_contract)
+    token_only = auxiliary_scale == 0.
+    if token_only:
+        demonstrations = 'off'
+    preferences = None if token_only else payload.get("levare_preferences")
+    if preferences is not None and not isinstance(preferences, str):
+        raise ValueError("真人候选对照文件路径必须是文本")
+    if preferences and preferences.strip():
+        if family not in LEVARE_FAMILIES:
+            raise ValueError("真人候选对照训练需要 Levare")
+        preferences = _path(preferences.strip(), "真人候选对照文件", exists=True)
+        if not preferences.is_file() or preferences.suffix.lower() not in {".json", ".jsonl"}:
+            raise ValueError("请选择 JSON 或 JSONL 真人候选对照文件")
+    else:
+        preferences = None
     if scope == 'levare_selection' and not (fixed or {}).get('levare_action_grounding'):
         raise ValueError('仅训练选择器需要已有动作编码的 Levare 检查点')
     if scope == PHRASE_SELECTOR and not checked.get('training_capabilities', {}).get('levare_phrase_writer'):
@@ -552,7 +571,7 @@ def start_train(handler,payload,*,runtime):
         prefix_contract = generated_prefix.read_bank(prefix_path).contract(prefix_mode)
     elif payload.get('generated_prefix_bank'):
         raise ValueError('请先选择生成前文实验模式')
-    if scope in PHRASE_SCOPES and (prefix_mode != 'off' or payload.get('levare_preferences')):
+    if scope in PHRASE_SCOPES and (prefix_mode != 'off' or preferences):
         raise ValueError('新构思从人写的谱面学习。请关闭生成前文和候选偏好输入。')
     if mode == 'resume' and prefix_contract != saved_prefix:
         raise ValueError('断点续训需要沿用保存时的生成前文模式与样本文件')
@@ -675,6 +694,8 @@ def start_train(handler,payload,*,runtime):
             _arg(args, '--levare-demonstrations', demonstrations)
     prep = resolve_preparation(prep_requested, family, mode, fixed if parent else None, scope)
     music = music_learning_options(payload, family, mode, fixed if parent else None, scope)
+    if token_only:
+        check_token_only_readers(fixed, prep, music)
     for key in ('levare_reprise', 'levare_phrasing'):
         requested = payload.get(key, 'auto')
         if family == LEVARE_V2_FAMILY:
@@ -849,9 +870,9 @@ def start_train(handler,payload,*,runtime):
     selection_summary = {key: value for key, value in selection.items() if key != 'songs'} if selection else None
     settings.update(mode=mode,manifest=str(manifest),cache_dir=str(cache),dataset_selection=selection_summary)
     if manifest_data.get('mechanics_manifests'):
-        if hand == 'off' or scope == 'intent_only':
+        if not token_only and (hand == 'off' or scope == 'intent_only'):
             raise ValueError('仅练动作的来源需要启用「下一组动作预判」，并使用可训练动作分支的微调范围')
-        settings['mechanics_manifests'] = manifest_data['mechanics_manifests']
+        settings['skipped_mechanics_manifests' if token_only else 'mechanics_manifests'] = manifest_data['mechanics_manifests']
     if 'auto_quality_manifests' in manifest_data:
         effective_data = manifest_data if manifest == source_manifest else json.loads(manifest.read_text(encoding='utf-8-sig'))
         adopted = resolve_auto_quality_policy(auto_quality,manifest,checked.get('training_contract') if parent else None,

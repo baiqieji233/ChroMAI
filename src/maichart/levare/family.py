@@ -45,11 +45,11 @@ def demonstration_probability(progress):
 
 
 def resolve_auxiliary_scale(requested, family, mode, scope, contract):
-    """Keep all supervised heads active, with a fixed scale for the entire run."""
+    """Zero is a separate token-only objective, never a zero times auxiliary loss."""
     saved = contract.get('levare', {}).get('auxiliary_scale', 1.) if mode == 'resume' and family == LEVARE_V2_FAMILY else 1.
     value = saved if requested in (None, 'auto') else requested
-    if isinstance(value, bool) or str(value) not in ('1', '1.0', '0.5', '0.25'):
-        raise ValueError('辅助任务比重应为 1、0.5 或 0.25。')
+    if isinstance(value, bool) or str(value) not in ('1', '1.0', '0.5', '0.25', '0', '0.0'):
+        raise ValueError('辅助任务比重应为 1、0.5、0.25 或 0。')
     value = float(value)
     if mode == 'resume' and value != saved:
         raise ValueError('断点续训须沿用检查点的辅助任务比重。')

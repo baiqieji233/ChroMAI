@@ -459,7 +459,7 @@ def _arrival_at(state, beat, clock):
     return [float(beat), *np.asarray(fields, np.float32).clip(-8, 8).astype(np.float16).tolist()]
 
 
-def group_item(rows, begin, end, clock, cursor, points, item, codec):
+def group_item(rows, begin, end, clock, cursor, points, item, codec, *, supervise=True):
     length = end - begin
     start = max(0, begin - HISTORY)
     # One additional query after the last event for EOS or the next event.
@@ -473,8 +473,10 @@ def group_item(rows, begin, end, clock, cursor, points, item, codec):
     tgt = int(np.flatnonzero(ids == codec.tgt_id)[0])
     query = np.zeros(len(ids), dtype=np.int64)
     query[tgt:] = 1 + np.cumsum(ids[tgt:] == codec.event_end_id)
-    weights = np.zeros(length + 1, np.float32)
-    if length:
+    if supervise:
+        weights = np.zeros(length + 1, np.float32)
+        item['levare_group_weight'] = torch.from_numpy(weights)
+    if length and supervise:
         # End-of-group labels belong to their completed event and respect
         # region weights. A truncated final input still has its final label.
         labels = item['labels'].numpy()
@@ -490,6 +492,10 @@ def group_item(rows, begin, end, clock, cursor, points, item, codec):
         facts = facts[:, :PARALLEL_WIDTH]
         if length:
             item['levare_landing'] = torch.from_numpy(_landing_table(facts, times))
+            # Odd addresses prepare the next time, even ones use that time
+            # after the actual F: token. END_EVENT prepares the next decision.
+            query[tgt:] += np.cumsum(np.isin(ids[tgt:], tuple(codec.phases)))
+        if length and supervise:
             # Reuse the actual encoded material after [PHASE], F:. Chord
             # order and equivalent durations (e.g. [2:1] and [4:2]) must
             # not turn an identical copy into a negative review example.
@@ -500,14 +506,12 @@ def group_item(rows, begin, end, clock, cursor, points, item, codec):
                 key = labels[left:right].tobytes()
                 material.append(seen.setdefault(key, len(seen) + 1))
             item['levare_material_ids'] = torch.tensor(material, dtype=torch.long)
-            # Odd addresses prepare the next time, even ones use that time
-            # after the actual F: token. END_EVENT prepares the next decision.
-            query[tgt:] += np.cumsum(np.isin(ids[tgt:], tuple(codec.phases)))
     item.update(levare_group_facts=torch.from_numpy(facts), levare_group_clock=torch.from_numpy(times),
-                levare_group_index=torch.from_numpy(query), levare_group_weight=torch.from_numpy(weights))
+                levare_group_index=torch.from_numpy(query))
 
 
 class LevareV2Dataset(LevareDataset):
+    token_only = False
     parallel_sweeps = False
     author_context = False
     reprise = False
@@ -520,7 +524,10 @@ class LevareV2Dataset(LevareDataset):
 
     def __init__(self, *args, parallel_sweeps=False, author_context=False, preparation=False,
                  reprise=False, phrasing=False, motion_reprise=False, interval=False, response=False,
-                 partner=False, alignment=False, legacy_supervision=False, **kwargs):
+                 partner=False, alignment=False, legacy_supervision=False, token_only=False, **kwargs):
+        self.token_only = token_only
+        if token_only:
+            kwargs['full_sources_only'] = True
         self.legacy_supervision = legacy_supervision
         if (reprise or phrasing) and not author_context:
             raise ValueError('乐句呼应与采音学习需要 Levare v2 的成稿记忆')
@@ -644,7 +651,7 @@ class LevareV2Dataset(LevareDataset):
 
     def __getitem__(self, index):
         item = super().__getitem__(index)
-        if self.author_context and 'levare_group_weight' in item:
+        if not self.token_only and self.author_context and 'levare_group_weight' in item:
             # Derive targets once per approved chart, never from the limited
             # slice. They are intentionally absent from build_stream(), which
             # is also used for real generation and review of proposed edits.
@@ -779,6 +786,8 @@ class LevareV2Dataset(LevareDataset):
         return self._group_tables[key]
 
     def build_stream(self, song, points, cursor, *, target=(), **kwargs):
+        if self.token_only:
+            kwargs['curve_teacher'] = False
         item = super().build_stream(song, points, cursor, target=target, **kwargs)
         begin = kwargs.get('_prefix_end')
         if begin is not None and points is song.points:
@@ -799,7 +808,8 @@ class LevareV2Dataset(LevareDataset):
                 if not rows:
                     width = PARALLEL_WIDTH if self.parallel_sweeps else WIDTH
                     rows = np.empty((0, width + (AUTHOR_WIDTH if self.author_context else 0)), dtype=np.float16)
-        group_item(rows, begin, begin + len(target), song.clock, cursor, full, item, self.codec)
+        group_item(rows, begin, begin + len(target), song.clock, cursor, full, item, self.codec,
+                   supervise=not self.token_only)
         if self.interval and target:
             from .intervals import attach
             attach(item, self.codec, full, begin, cursor)

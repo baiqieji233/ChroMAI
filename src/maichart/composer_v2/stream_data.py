@@ -918,6 +918,10 @@ class StreamDataset(ComposerV2Dataset):
             extra = float(scores[index]) * fraction / (1. - fraction)
             item['token_weights'] *= 1. + extra
             item['musical_relation_extra_fraction'] = extra / (1. + extra)
+        if getattr(self, 'token_only', False):
+            # build_stream has already constructed the causal hand timeline,
+            # musical inputs and group history. What follows is supervision.
+            return item
         if getattr(self,'hand_plan_policy','off')!='off':
             from .hand_plan import add_item
             add_item(item,self,song,self._configuration(si),begin,end)

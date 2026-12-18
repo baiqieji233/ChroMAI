@@ -340,6 +340,8 @@ def _quality_rows(manifest, data, sources, options, digest, composition, *, read
     def _eligibility_reason(chart):
         if not 4 <= chart.slot <= 6:
             return "non_training_slot"
+        if options.get("token_only") and chart.metadata.get("learning_role") == "mechanics":
+            return "mechanics_skipped"
         raw = chart.metadata.get("level_raw", chart.metadata.get("level"))
         reason = metadata_exclusion(
             chart.slot, raw, difficulty.effective_slots, None, difficulty.min_declared_level
@@ -730,7 +732,7 @@ def inspect_training_sources(payload, runtime):
     from maichart.composer_v2 import chart_dialect
     from maichart.composer_v2.train import resolve_zero_unmarked_policy
     from .composer_api import _path
-    from .composer_v2_api import _choice, _family, _inspect_for_family, _integer
+    from .composer_v2_api import _choice, _family, _inspect_for_family, _integer, _preview_token_only
 
     settings = payload["training_source_preview"]
     if not isinstance(settings, dict):
@@ -749,6 +751,7 @@ def inspect_training_sources(payload, runtime):
         sequence = checked.get("sequence_policy", "window_v1")
 
     quality = settings.get("quality_enabled", saved.get("quality_enabled", True) if resume else True)
+    token_only = _preview_token_only(settings, _family(payload), mode, parent)
     if not isinstance(quality, bool):
         raise ValueError("质量加权必须是布尔值")
     policy = _choice(settings, "auto_quality_policy", "auto", {"auto", "on", "off"})
@@ -765,6 +768,7 @@ def inspect_training_sources(payload, runtime):
             return _inspect_selection(payload, runtime, Path(folder), settings, options=dict(
                 quality=quality, policy=policy, difficulty=difficulty, sequence=sequence, legacy=legacy,
                 limit=limit, mode=mode, parent=parent, saved=saved, cache_dir=cache_dir, dialect=dialect,
+                token_only=token_only,
                 saved_identity=((checked.get("data_contract") or {}).get("train") or {}) if resume else {},
             ), digest=digest)
     finally:

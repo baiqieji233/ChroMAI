@@ -90,7 +90,7 @@ def _context_shape(config, long_batch, training_window_events=None):
 
 def _training_peak(config, vocab, parameters, trainable, batch, act_bytes, recompute,
                    flash_decoder, long_batch, preference_training=False, bf16_replay=False,
-                   training_window_events=None, train_encoders=None):
+                   training_window_events=None, train_encoders=None, token_only=False):
     tokens, tiles, local_frames = _context_shape(config, long_batch, training_window_events)
     levare = config.family in LEVARE_FAMILIES
     if levare:
@@ -150,7 +150,7 @@ def _training_peak(config, vocab, parameters, trainable, batch, act_bytes, recom
         # The model reads an additional full-song bank alongside the v2 summary.
         # Long batches include infill, for which the automatic decoder policy
         # also recomputes the extra song blocks.
-        music_saved = (4 * width if recompute == 'all' or long_batch and recompute == 'decoder'
+        music_saved = (4 * width if recompute == 'all' or long_batch and not token_only and recompute == 'decoder'
                        else encoder_layer)
         events = min(tokens, max(1, tokens // 8))
         full_song = music * (4 * (1024 + MUSIC_DIM) + music_saved * config.song_layers)
@@ -195,7 +195,7 @@ def _training_peak(config, vocab, parameters, trainable, batch, act_bytes, recom
                 # raw peaks do not participate in whole-song self-attention.
                 extra += batch * (2 * MAX_CANDIDATES * 384 + events * 256) * 4
         backward_peak += extra
-        if long_batch:
+        if long_batch and not token_only:
             extra_decoder = 4 * sequence * width * config.layers if recompute == 'auxiliary' else decoder_saved
             backward_peak += extra_decoder + vocabulary_loss + agenda
             if preference_training:
@@ -225,7 +225,7 @@ def estimate_memory(config, vocab, parameters, trainable, *, mode, requested_dev
                     requested_precision='auto', batch=1, activation_checkpointing='auto',
                     decoder_flash_attention='off', cuda_budget=0., audio_device='auto',
                     inference_backend='auto', count=1, parallel=1, preference_training=False, training_window_events=None,
-                    train_encoders=None):
+                    train_encoders=None, token_only=False):
     import torch
 
     training = mode != 'generate'
@@ -268,7 +268,8 @@ def estimate_memory(config, vocab, parameters, trainable, *, mode, requested_dev
             act_bytes = 4 if precision == 'fp32' or precision == 'auto' and long_batch else 2
             size = _training_peak(config, vocab, parameters, trainable, batch, act_bytes,
                                   scope, flash and act_bytes == 2, long_batch, preference_training,
-                                  device == 'cuda' and act_bytes == 2 and precision != 'fp16', training_window_events, train_encoders)
+                                  device == 'cuda' and act_bytes == 2 and precision != 'fp16', training_window_events,
+                                  train_encoders, token_only)
         else:
             size = _generation_peak(config, vocab, parameters, long_batch)
         # CUDA/runtime allocations and the caching allocator depend on the host.
@@ -292,8 +293,8 @@ def estimate_memory(config, vocab, parameters, trainable, *, mode, requested_dev
     combined = peak if device == 'xpu' else [max(value, audio) for value, audio in zip(peak, audio_peak or (0, 0))]
     cuda_report = {key: cuda[key] for key in ('name', 'free_bytes', 'total_bytes')} if cuda else None
     return dict(device=device, precision=precision, peak_bytes=combined, model_peak_bytes=peak,
-                levare_edit_peak=training and config.family in LEVARE_FAMILIES,
-                levare_preference_peak=training and config.family in LEVARE_FAMILIES and preference_training,
+                levare_edit_peak=training and not token_only and config.family in LEVARE_FAMILIES,
+                levare_preference_peak=training and not token_only and config.family in LEVARE_FAMILIES and preference_training,
                 audio_peak_bytes=audio_peak, workers=workers, activation_checkpointing=scope,
                 tokens_per_sample=[_context_shape(config, long_batch, training_window_events)[0] for long_batch in (False, True)],
                 batch_size=batch if training else None, cuda=cuda_report,
