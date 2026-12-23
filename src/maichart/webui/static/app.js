@@ -11,7 +11,7 @@ const V2_INHERITED_LEARNING_FIELDS = [...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_
   ...V2_PREFIX_FIELDS, 'music_context', 'onset_readout', 'intensity_curve', 'rhythm_structure', 'timing_recovery', 'slide_route_learning', 'lr_decay_end_step', 'intent_policy', 'training_window_events'];
 COMPOSER_V2_FIELDS.push(...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_DEVELOPMENT_FIELDS, 'lr_decay_end_step', 'intent_policy', ...V2_PREFIX_FIELDS);
 COMPOSER_V2_FIELDS.push('slide_route_learning', 'hand_label_workers', 'training_window_events', 'validation_every_saves');
-const LEVARE_GROUP_FIELDS = ['levare_preparation','levare_reprise','levare_phrasing','levare_demonstrations','levare_auxiliary_scale'];
+const LEVARE_GROUP_FIELDS = ['levare_preparation','levare_reprise','levare_phrasing','levare_demonstrations','levare_auxiliary_scale','levare_transitions'];
 function repriseLabel(config) {
   return ["键型", "星轨", config?.levare_motion_reprise && "走向",
     (config?.levare_response || config?.levare_interval) && "节奏时长", config?.levare_alignment && "整组走向", config?.levare_partner && "双押配对"].filter(Boolean).join("、");
@@ -44,7 +44,11 @@ function levareAuxiliaryState() {
   const editable = supported && mode === "finetune";
   const visible = editable || (supported && saved !== null);
   const scale = saved ? saved.levare?.auxiliary_scale ?? 1 : valueOrDefault("#v2TrainLevareAuxiliaryScale", "1");
-  return {editable, visible, tokenOnly:visible && String(scale) === "0"};
+  const tokenOnly = visible && String(scale) === "0";
+  const transitionVisible = (visible || (levareV2 && mode === "fresh")) && !tokenOnly;
+  const transitions = transitionVisible && (saved ? !!saved.levare?.transitions :
+    valueOrDefault("#v2TrainLevareTransitions", "auto") === "on");
+  return {editable, visible, tokenOnly, transitionVisible, transitions};
 }
 
 function composerV2TrainingPayload(options={}) {
@@ -62,6 +66,7 @@ function composerV2TrainingPayload(options={}) {
   for(const key of V2_PREFIX_FIELDS)strings.add(key);
   for(const key of COMPOSER_V2_FIELDS) {
     if(LEVARE_GROUP_FIELDS.includes(key) && payload.model_family!=='levare_v2')continue;
+    if(key === 'levare_transitions' && (!auxiliary.transitionVisible || payload.mode === 'resume')) continue;
     if(['levare_demonstrations','levare_auxiliary_scale'].includes(key)
         && (!auxiliary.editable || element('#'+v2FieldId(key))?.disabled))continue;
     if(key==='song_layers' && payload.mode!=='fresh')continue;
@@ -87,6 +92,7 @@ function composerV2TrainingPayload(options={}) {
     const preferences = valueOrDefault("#levarePreferencesPath", "").trim();
     if (Number(payload.levare_auxiliary_scale) === 0) payload.levare_demonstrations = 'off';
     else if (!auxiliary.tokenOnly && preferences) payload.levare_preferences = preferences;
+    if (payload.levare_transitions === 'on') payload.levare_demonstrations = 'off';
   }
   if(payload.mode!=='finetune')delete payload.finetune_scope;
   if(payload.lr_schedule==='constant')delete payload.lr_decay_end_step;
@@ -641,6 +647,7 @@ function applyComposerV2Inspection(data) {
   for (const key of LEVARE_GROUP_FIELDS) saved[key] = data.model_config?.[key] ? 'on' : 'off';
   saved.levare_demonstrations = data.training_contract?.levare?.demonstrations ?? "auto";
   saved.levare_auxiliary_scale = data.training_contract?.levare?.auxiliary_scale ?? 1;
+  saved.levare_transitions = data.training_contract?.levare?.transitions ? "on" : "off";
   if (saved.levare_auxiliary_scale === 0)
     saved.hand_label_limit = data.training_contract?.hand_labels?.validation?.limit ?? '';
   if (data.model_config?.levare_interval) saved.levare_phrasing = "interval";
@@ -1243,6 +1250,12 @@ function composerV2TrainingView(task) {
     ['配置 token loss（同一累计范围）',show(n(metrics,'component_loss'))],
     ...(n(metrics,'objective_loss')===null?[]:[['反向传播总目标',show(n(metrics,'objective_loss'))]]),
     ...(n(metrics,'levare_demo_probability')===null?[]:[['最近一步原谱构思示范概率（上限）',show(n(metrics,'levare_demo_probability')*100,2)+'%']]),
+    ...((metrics?.levare_transitions ?? settings?.levare_transitions) === 'on'
+       ? [['配置转折与候选学习', '开启 · 自行构思']] : []),
+    ...(metrics?.levare_transition_counts ? [
+      ['本次运行 · 延续 / 转折', metrics.levare_transition_counts.kept + ' / ' + metrics.levare_transition_counts.changed],
+      ['同类前文下的延续与转折配对', metrics.levare_transition_counts.pairs + ' 对']
+    ] : []),
     ...(auxiliaryScale===null?[]:[['辅助任务比重',tokenOnly
         ? '0 倍（仅主任务，辅助指标仅做验证）' : show(auxiliaryScale,2)+' 倍']]),
     ...(tokenOnly || n(metrics,'full_strength_objective_loss')===null?[]:[['按原比重计算的总目标（仅对照）',show(n(metrics,'full_strength_objective_loss'))]]),
@@ -1354,6 +1367,7 @@ function composerV2TrainingView(task) {
     const choices = groupValidation?.validation_group_choices;
     const starts = groupValidation?.validation_group_starts?.all;
     const continuation = groupValidation?.validation_continuity;
+    const candidates = groupValidation?.validation_transition_candidates;
     if (continuation) {
       const matched = key => {
         const item = continuation[key];
@@ -1367,6 +1381,13 @@ function composerV2TrainingView(task) {
         ["已知拍位，猜起手类型", matched("kind")],
         ["沿用前面规律的类型", matched("kind_kept")],
         ["打破前面规律的类型", matched("kind_changed")],
+        ...(candidates ? [
+          ["转折未命中时，换候选可命中", candidates.misses
+            ? `${candidates.recoverable} / ${candidates.misses}` : "没有未命中的转折"],
+          ["转折未命中时，三个候选首选相同", candidates.misses
+            ? `${candidates.same_kind} / ${candidates.misses}` : "没有未命中的转折"],
+          ["候选核对范围", "保持前文和拍位不变，只替换当前动作建议，统计首音种类。"]
+        ] : []),
         ["拍位与起手类型都对", matched("clock_and_kind")],
         ["核对方式", "给定人写前文，比较模型首选与原谱。括号内为相符组数和核对总数。"],
       ]]);
@@ -1461,6 +1482,8 @@ function composerV2TrainingView(task) {
       ...auxiliaryRows(
         ["有效监督权重", show(n(groupMetrics, "levare_group_mass"), 1)],
         ["配置组总损失", show(n(groupMetrics, "levare_group_loss"))],
+        ...(groupMetrics?.levare_transition_loss != null
+          ? [["配置延续、转折与候选损失", show(n(groupMetrics, "levare_transition_loss"))]] : []),
         ["动作辨认损失", show(n(groupMetrics, "levare_recognition_loss"))],
         ["写法选择损失", show(n(groupMetrics, "levare_selection_group_loss"))],
         ["动作关系损失", show(n(groupMetrics, "levare_interaction_loss"))],
@@ -2578,6 +2601,7 @@ const recommendedLearning = {
   v2TrainLevareReprise: "auto", v2TrainLevarePhrasing: "auto",
   v2TrainLevareDemonstrations: "auto",
   v2TrainLevareAuxiliaryScale: "1",
+  v2TrainLevareTransitions: "auto",
   v2TrainFutureConfigurationPolicy: "auto", v2TrainFutureConfigurationWeight: "0.05",
   v2TrainMusicalContext: "auto", v2TrainMusicalContextProbability: "0.25",
   v2TrainMusicalRelationPolicy: "auto", v2TrainMusicalRelationFraction: "0.3",
@@ -4892,12 +4916,18 @@ function updateV2SongLayers() {
 
 function updateLevareAuxiliaryControls() {
   const resume = currentTrainingMode() === "resume";
-  const {editable, visible, tokenOnly} = levareAuxiliaryState();
+  const {editable, visible, tokenOnly, transitionVisible, transitions} = levareAuxiliaryState();
+  const turnField = element("#levareTransitionsField");
+  const turn = element("#v2TrainLevareTransitions");
+  if (turnField && turn) {
+    turnField.hidden = !transitionVisible;
+    turn.disabled = resume || !transitionVisible;
+  }
   for (const name of ["Demonstrations", "AuxiliaryScale"]) {
     const field = element("#levare" + name + "Field");
     const control = element("#v2TrainLevare" + name);
     if (!field || !control) continue;
-    field.hidden = !visible || (tokenOnly && name === "Demonstrations");
+    field.hidden = !visible || ((tokenOnly || transitions) && name === "Demonstrations");
     control.disabled = !editable || field.hidden;
     if (name === "Demonstrations") control.querySelector('[value="auto"]').textContent = resume
       ? "沿用原任务的示范进度" : "自动（本次微调从 50% 逐渐降至 0）";
@@ -7842,6 +7872,8 @@ async function submitTrain(options = {}) {
     if(options.autoPreprocess)throw new Error("请先准备训练清单。");
     const backend=await api("/api/status");
     if (payload.model_family === "levare_v2" && !backend.training_capabilities?.levare_v2_training) throw new Error("请重启 WebUI 后台以载入 Levare v2 训练。");
+    if (payload.levare_transitions === "on" && !backend.training_capabilities?.levare_v2_transitions)
+      throw new Error("请重启 WebUI 后台以支持配置转折与候选学习。");
     if (payload.levare_demonstrations === "off" && !backend.training_capabilities?.levare_v2_demonstrations)
       throw new Error("请重启 WebUI 后台以支持关闭原谱构思示范。");
     if (Number(payload.levare_auxiliary_scale) < 1 && !backend.training_capabilities?.levare_v2_auxiliary_scale)
@@ -10119,6 +10151,10 @@ on("#levarePreferencesFile", "change", (event) =>
   upload("levare_preferences", event.target.files[0], "#levarePreferencesPath", "#levarePreferencesUploadStatus"));
 on("#trainingCompatibility", "change", updateTrainingModelChoices);
 on("#v2RestoreLearning", "click", restoreRecommendedLearning);
+on("#v2TrainLevareTransitions", "change", () => {
+  updateTrainingControls();
+  saveSettings();
+});
 on("#v2TrainLevareAuxiliaryScale", "change", () => {
   updateTrainingControls();
   invalidateTrainingSourcePreview(false);

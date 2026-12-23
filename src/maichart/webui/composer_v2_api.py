@@ -521,11 +521,13 @@ def start_train(handler,payload,*,runtime):
     scope = resolve_finetune_scope(scope_requested, parent_contract, resume=mode == 'resume',
                                    initialized=mode == 'finetune', intent_policy=intent,
                                    previous_intent=fixed.get('intent_policy', 'off') if parent else 'off', family=family)
-    from maichart.levare.family import resolve_auxiliary_scale, resolve_demonstrations
-    demonstrations = resolve_demonstrations(payload.get('levare_demonstrations', 'auto'),
-                                            family, mode, scope, parent_contract)
+    from maichart.levare.family import resolve_auxiliary_scale, resolve_demonstrations, resolve_transitions
     auxiliary_scale = resolve_auxiliary_scale(payload.get('levare_auxiliary_scale'),
                                               family, mode, scope, parent_contract)
+    transitions = resolve_transitions(payload.get('levare_transitions', 'auto'), family, mode,
+                                      scope, parent_contract, auxiliary_scale, fixed if parent else {})
+    demonstrations = resolve_demonstrations(payload.get('levare_demonstrations', 'auto'),
+                                            family, mode, scope, parent_contract, transitions=transitions)
     token_only = auxiliary_scale == 0.
     if token_only:
         demonstrations = 'off'
@@ -688,6 +690,9 @@ def start_train(handler,payload,*,runtime):
     if family == LEVARE_V2_FAMILY:
         settings['levare_demonstrations'] = demonstrations
         settings['levare_auxiliary_scale'] = auxiliary_scale
+        settings['levare_transitions'] = 'on' if transitions else 'off'
+        if transitions:
+            _arg(args, '--levare-transitions', 'on')
         if auxiliary_scale != 1.:
             _arg(args, '--levare-auxiliary-scale', auxiliary_scale)
         if demonstrations == 'off':

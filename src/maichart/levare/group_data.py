@@ -511,6 +511,7 @@ def group_item(rows, begin, end, clock, cursor, points, item, codec, *, supervis
 
 
 class LevareV2Dataset(LevareDataset):
+    transitions = False
     token_only = False
     parallel_sweeps = False
     author_context = False
@@ -524,7 +525,9 @@ class LevareV2Dataset(LevareDataset):
 
     def __init__(self, *args, parallel_sweeps=False, author_context=False, preparation=False,
                  reprise=False, phrasing=False, motion_reprise=False, interval=False, response=False,
-                 partner=False, alignment=False, legacy_supervision=False, token_only=False, **kwargs):
+                 partner=False, alignment=False, legacy_supervision=False, token_only=False,
+                 transitions=False, **kwargs):
+        self.transitions = transitions and not token_only
         self.token_only = token_only
         if token_only:
             kwargs['full_sources_only'] = True
@@ -674,6 +677,9 @@ class LevareV2Dataset(LevareDataset):
                 if self.score_only:
                     from .continuity import markers
                     held_out = markers(song, facts, self.codec, 0, len(song.points), _quality_curve)
+                elif self.transitions and getattr(self, 'generated_prefix_views', None) is None:
+                    from .transitions import targets
+                    held_out = targets(song, facts, self.codec, times, approved)
                 # Forecast a gap only if both ends are authorized, even when
                 # the previous event belongs to the preceding loader slice.
                 intervals = np.r_[False, approved[1:] & approved[:-1]]
@@ -686,6 +692,15 @@ class LevareV2Dataset(LevareDataset):
                 item['levare_interval_support'] = torch.from_numpy(intervals[begin:self.ranges[index]])
             if self.score_only and held_out is not None:
                 item['levare_validation_marks'] = held_out[begin:self.ranges[index]]
+            elif self.transitions and held_out is not None:
+                from .transitions import attach
+                attach(item, held_out[begin:self.ranges[index]], self.codec)
+            elif self.transitions and not self.score_only:
+                from .transitions import attach, targets
+                song = self.songs[slot]
+                times = song.clock.at_floats([float(p.beat) for p in song.points])
+                attach(item, targets(song, self._facts(song), self.codec, times, _quality_curve(song, times) > 0,
+                                     begin=begin, end=self.ranges[index]), self.codec)
             if pulse is not None:
                 item['levare_pulse_target'] = pulse
                 if self.score_only:

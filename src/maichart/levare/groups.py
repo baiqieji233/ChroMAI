@@ -14,6 +14,7 @@ from maichart.composer_v2.motion_writing import PATHS, SHAPES as ROUTE_SYMBOLS
 LATENT = 32
 TRACKS = 4
 CHOICES = 3
+ACTION_GAIN = .65
 KINDS = ('tap', 'hold', 'slide', 'touch', 'touch_hold')
 SHAPES = tuple('slide_' + shape for shape in PATHS)
 ACTION_WIDTH = 8 + len(KINDS) + len(SHAPES)
@@ -478,9 +479,9 @@ class ConfigurationGroups(nn.Module):
             rim = rim + (pair - pair.mean(-1, keepdim=True)) * double[..., None]
             # Both new write paths start at zero. The old warmup scaled a
             # pretrained classifier; applying it here would block step one.
-            return F.pad(.65 * torch.cat((rim, moves[..., 8:]), -1).tanh(), (0, 1))
+            return F.pad(ACTION_GAIN * torch.cat((rim, moves[..., 8:]), -1).tanh(), (0, 1))
         influence = self.updates.float().clamp(max=64) / 64
-        return .65 * influence * torch.cat((rim, moves[..., 8:]), -1).tanh()
+        return ACTION_GAIN * influence * torch.cat((rim, moves[..., 8:]), -1).tanh()
 
     def _read(self, facts):
         embedded = self.encoder(facts)
@@ -1032,7 +1033,7 @@ class ConfigurationGroups(nn.Module):
                 # Draw in both arms of the ablation to keep subsequent dropout
                 # aligned. The teacher still supervises the proposal losses.
                 guide = torch.rand_like(reference[..., 0]) < probability
-                if self.demonstrations:
+                if self.demonstrations and 'levare_turns' not in batch:
                     guide &= batch['levare_group_weight'][:, :-1] > 0
                     guided = torch.where(guide[..., None], reference, chosen[:, :-1])
                     chosen = torch.cat((guided, chosen[:, -1:]), dim=1)
@@ -1075,6 +1076,9 @@ class ConfigurationGroups(nn.Module):
             metrics['levare_reprise_bias'] = echo[..., 8:8+len(KINDS)]
             if hasattr(self, 'motion_reprise'):
                 metrics['levare_motion_bias'] = echo[..., :8]
-        return dict(delta=delta, causal=auxiliary, metrics=metrics, choice=indices,
+        result = dict(delta=delta, causal=auxiliary, metrics=metrics, choice=indices,
                     prepared=prepared, initial_choice=initial,
                     confidence=scores[..., -1].sigmoid(), active=active, close=close)
+        if self.training and learn and 'levare_turns' in batch:
+            result['turn_scores'] = scores
+        return result

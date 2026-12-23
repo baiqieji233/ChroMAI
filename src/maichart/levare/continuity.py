@@ -1,7 +1,7 @@
 """Measure departures from an established pattern, without another model pass.
 
-The marks belong to the scoring code only. The chart is allowed to determine
-which answers count, never which answers are offered to the writer.
+The optional transition objective shares the prefix detector. Validation
+marks remain outside the writer and never affect its choices.
 """
 import numpy as np
 import torch

@@ -46,6 +46,8 @@ def parser():
     result=argparse.ArgumentParser(description=__doc__)
     result.add_argument('--family',choices=CONTINUOUS_FAMILIES,default=FAMILY)
     result.add_argument('--levare-preferences', help='Reviewed candidate comparison file for Levare training')
+    result.add_argument('--levare-transitions', choices=('auto', 'on', 'off'), default='auto',
+                        help='Levare v2 配置转折与候选学习。启用时关闭原谱构思示范，自动仅在续训时继承。')
     result.add_argument('--levare-demonstrations', choices=('auto', 'off'), default='auto',
                         help='Levare v2 微调时可关闭原谱构思示范。仍用真人谱面监督全曲计划和配置组。')
     result.add_argument('--levare-auxiliary-scale', type=float, choices=(1., .5, .25, 0.),
@@ -441,6 +443,7 @@ def _validate(model,loader,device,precision,maximum):
     phrase_totals = torch.zeros(3, device=device) if free_phrases else None
     has_groups = hasattr(model, 'levare_group')
     continuity_totals = None
+    candidate_totals = None
     reprise_totals = motion_totals = time_support = partner_totals = alignment_totals = None
     if getattr(model.config, 'levare_reprise', False):
         from maichart.levare import reprise as reprise_metrics
@@ -520,6 +523,8 @@ def _validate(model,loader,device,precision,maximum):
                 batch = dict(batch)
                 marks = batch.pop('levare_validation_marks')
                 locations = continuity.locate(batch, marks, model.codec, device)
+                if locations is not None and hasattr(model, 'turn_kind_ids'):
+                    batch['levare_assess_turns'] = True
             batch=_device_batch(batch,device)
             if getattr(model.config, 'family', None) in LEVARE_FAMILIES and not free_phrases:
                 batch['levare_score_only'] = True
@@ -538,6 +543,11 @@ def _validate(model,loader,device,precision,maximum):
             if locations is not None:
                 measured = continuity.totals(batch, output['logits'], locations)
                 continuity_totals = measured if continuity_totals is None else continuity_totals + measured
+                if 'levare_candidate_deltas' in output:
+                    from maichart.levare.transitions import candidate_counts
+                    counts = candidate_counts(batch, output['logits'], locations, model.turn_kind_ids,
+                                              output['levare_candidate_deltas'])
+                    candidate_totals = counts if candidate_totals is None else candidate_totals + counts
             if pressure_totals is not None and 'levare_pressure_stats' in output:
                 pressure_totals += output['levare_pressure_stats']
             if reprise_totals is not None and 'levare_reprise_bias' in output:
@@ -636,6 +646,9 @@ def _validate(model,loader,device,precision,maximum):
                                                validation_group_choices=detail[-CHOICES:], validation_group_relations=breakdown)
         if continuity_totals is not None:
             model.validation_intent_metrics['validation_continuity'] = continuity.summary(continuity_totals)
+        if candidate_totals is not None:
+            model.validation_intent_metrics['validation_transition_candidates'] = dict(zip(
+                ('changes', 'misses', 'recoverable', 'same_kind'), candidate_totals.tolist()))
         if pressure_totals is not None:
             model.validation_intent_metrics.update(validation_summary(pressure_totals))
         if reprise_totals is not None:
@@ -902,11 +915,16 @@ def _train(args):
     args.finetune_scope = resolve_finetune_scope(
         getattr(args, 'finetune_scope', 'auto'), parent_contract, resume=bool(args.resume),
         initialized=bool(args.init_checkpoint), intent_policy=args.intent_policy, previous_intent=previous_intent, family=family)
-    from maichart.levare.family import resolve_auxiliary_scale, resolve_demonstrations, demonstration_probability
-    args.levare_demonstrations = resolve_demonstrations(
-        getattr(args, 'levare_demonstrations', 'auto'), family, mode, args.finetune_scope, parent_contract)
+    from maichart.levare.family import (resolve_auxiliary_scale, resolve_demonstrations,
+        demonstration_probability, resolve_transitions, TRANSITION_POLICY)
     args.levare_auxiliary_scale = resolve_auxiliary_scale(
         getattr(args, 'levare_auxiliary_scale', None), family, mode, args.finetune_scope, parent_contract)
+    transitions = resolve_transitions(getattr(args, 'levare_transitions', 'auto'), family, mode,
+                                     args.finetune_scope, parent_contract, args.levare_auxiliary_scale, parent_model)
+    args.levare_transitions = 'on' if transitions else 'off'
+    args.levare_demonstrations = resolve_demonstrations(
+        getattr(args, 'levare_demonstrations', 'auto'), family, mode, args.finetune_scope, parent_contract,
+        transitions=transitions)
     token_only = args.levare_auxiliary_scale == 0.
     scaled_auxiliary = 0. < args.levare_auxiliary_scale < 1.
     if token_only:
@@ -1205,6 +1223,8 @@ def _train(args):
     if phrase_training:
         options.update(free_phrase_targets=True, validate_fixed_vocabulary=True, full_sources_only=True)
     train_options=dict(options)
+    if transitions:
+        train_options['transitions'] = True
     if token_only:
         train_options['token_only'] = True
     feedback = getattr(args, 'levare_preferences', None)
@@ -1391,6 +1411,8 @@ def _train(args):
                 contract['levare']['supervision_weights'] = weight_policy
             if args.levare_demonstrations == 'off':
                 contract['levare']['demonstrations'] = 'off'
+            if transitions:
+                contract['levare']['transitions'] = TRANSITION_POLICY
             if scaled_auxiliary or token_only:
                 contract['levare']['auxiliary_scale'] = args.levare_auxiliary_scale
             if config.levare_local_norm:
@@ -1701,6 +1723,8 @@ def _train(args):
             levare_names += ('levare_phrasing_mass', 'levare_phrasing_loss')
         if config.levare_interval:
             levare_names += ('levare_interval_loss',)
+        if transitions:
+            levare_names += ('levare_transition_loss',)
     levare_totals = torch.zeros((2, len(levare_names)), device=device) if family in LEVARE_FAMILIES else None
     levare_pending = torch.zeros_like(levare_totals) if levare_totals is not None and not token_only else None
     if levare_pending is not None:
@@ -1709,6 +1733,9 @@ def _train(args):
     elif token_only:
         absent = levare_totals.new_zeros(())
     pending_human = False
+    if transitions:
+        transition_counts = np.zeros(3, dtype=np.int64)
+        pending_transitions = np.zeros_like(transition_counts)
     phrase_signal = torch.zeros((), device=device, dtype=torch.bool) if phrase_training else None
     def supervision_audit():
         fraction=running_relation_mass/running_mass if running_mass else 0.
@@ -1721,6 +1748,10 @@ def _train(args):
                 extra['levare_demo_probability'] = (demonstration_probability(model.levare_group.progress)
                                                     if model.levare_group.demonstrations else 0.)
                 extra['levare_auxiliary_scale'] = model.auxiliary_scale
+                extra['levare_transitions'] = args.levare_transitions
+                if transitions:
+                    extra['levare_transition_counts'] = dict(zip(
+                        ('kept', 'changed', 'pairs'), transition_counts.tolist()))
                 extra['levare_token_only'] = token_only
                 if phrasing:
                     extra['levare_phrasing_updates'] = int(model.levare_group.phrasing.updates)
@@ -1884,6 +1915,13 @@ def _train(args):
             mechanics_mass=batch.get('mechanics_mass',0.)
             budget=max(1.,mass+mechanics_mass) if cpu_valid else 1.
             _select_loss_positions(batch)
+            if transitions and 'levare_turns' in batch:
+                # Count on the CPU, before transfer. Only commit finite updates.
+                turns = batch['levare_turns'].numpy()
+                eligible = turns[..., 1] > 0
+                changed = np.count_nonzero(eligible & (turns[..., 1] - 1 != turns[..., 2]))
+                pending_transitions += (np.count_nonzero(eligible) - changed, changed,
+                                        np.count_nonzero(turns[..., 3]) // 2)
             if route_supervision is not None:
                 route_supervision.attach(batch)
             batch=_device_batch(batch,device)
@@ -1967,6 +2005,8 @@ def _train(args):
                     group['lr'] = group.get('base_lr', args.lr) * factor
                 if finite:
                     scaler.step(optimizer);state["optimizer_steps"]+=1
+                    if transitions:
+                        transition_counts += pending_transitions
                     if phrase_signal is not None:
                         counter = (model.levare_phrase.writer_updates if args.finetune_scope == PHRASE_WRITER
                                    else model.levare_phrase.selector_updates)
@@ -2003,6 +2043,8 @@ def _train(args):
                 if recent is not None:
                     update_end = recent.mark()
                 group_metrics.zero_();group_finite.fill_(True)
+                if transitions:
+                    pending_transitions.fill(0)
                 if levare_pending is not None:
                     levare_pending.zero_()
                     pending_human = False

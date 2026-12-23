@@ -473,6 +473,48 @@ def check(root):
     run(v2, root/'resume_no_demos', *checked, '--resume', str(opted_out / last.name), '--max-steps', '2')
     assert read(root/'resume_no_demos'/last.name)['training_contract']['levare']['demonstrations'] == 'off'
     assert read(root/'resume_no_demos'/last.name)['training_contract']['levare']['auxiliary_scale'] == .25
+    # The new loss is strictly a training policy. It must not add weights,
+    # change the inference contract or silently change an existing run.
+    from maichart.levare.family import TRANSITION_POLICY
+    trans = root / 'transitions'
+    both = ('--init-checkpoint', str(fresh / inference.name), '--levare-auxiliary-scale', '.25',
+            '--levare-transitions', 'on')
+    run(v2, trans, *checked, *both, '--max-steps', '1')
+    first_turn = read(trans / last.name)
+    assert first_turn['training_contract']['levare']['transitions'] == TRANSITION_POLICY
+    assert first_turn['training_contract']['levare']['demonstrations'] == 'off'
+    assert first_turn['model_state_dict'].keys() == no_demo['model_state_dict'].keys()
+    assert inspect_payload(read(trans / inference.name))['can_generate']
+    checked_turn = next(v for v in run.progress if v.get('validation_transition_candidates'))
+    change = checked_turn['validation_continuity']['kind_changed']
+    alternatives = checked_turn['validation_transition_candidates']
+    assert alternatives['changes'] == change['count']
+    assert alternatives['misses'] == change['count'] - change['hits']
+    assert alternatives['same_kind'] + alternatives['recoverable'] <= alternatives['misses']
+    assert set(first_turn['supervision_audit']['levare_transition_counts']) == {'kept', 'changed', 'pairs'}
+    run(v2, root/'resume_transitions', *checked, '--resume', str(trans / last.name), '--max-steps', '2')
+    continued_turn = read(root/'resume_transitions'/last.name)
+    assert continued_turn['training_contract']['levare']['transitions'] == TRANSITION_POLICY
+    assert continued_turn['supervision_audit']['levare_demo_probability'] == 0.
+    assert 'levare_transition_loss' in continued_turn['supervision_audit']['levare_losses']
+    run(v2, root/'full_transitions', *checked, *both, '--max-steps', '2')
+    plain_turn = read(root/'full_transitions'/last.name)
+    for key, value in plain_turn['model_state_dict'].items():
+        torch.testing.assert_close(value, continued_turn['model_state_dict'][key], rtol=0, atol=0)
+    for origin, request in ((trans, 'off'), (opted_out, 'on')):
+        try:
+            run(v2, root/'invalid_transitions', *checked, '--resume', str(origin / last.name),
+                '--levare-transitions', request, '--max-steps', '2')
+        except ValueError as exc:
+            assert '配置转折' in str(exc), exc
+        else:
+            raise AssertionError('Resume changed the transition objective')
+    run(v2, root/'fresh_turn', *checked, '--levare-transitions', 'on', '--max-steps', '2',
+        '--training-window-events', '10')
+    from_scratch = read(root/'fresh_turn'/last.name)
+    assert from_scratch['supervision_audit']['levare_transition_counts']['pairs'] > 0
+    assert from_scratch['supervision_audit']['levare_losses']['levare_transition_loss'] > 0
+    assert from_scratch['training_contract']['levare']['demonstrations'] == 'off'
     check_token_only(root, run, echo / inference.name, checked)
     # Old jobs had neither field. Never switch them to a new objective on resume.
     previous_contract = read(fresh / last.name)

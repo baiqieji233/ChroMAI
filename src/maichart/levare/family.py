@@ -25,15 +25,42 @@ def supervision_weight_policy(parent_contract, *, resume):
     return policy
 
 
-def resolve_demonstrations(requested, family, mode, scope, contract):
-    """Only a new fine-tune may opt out of showing examples to the writer."""
+TRANSITION_POLICY = 'paired_continuations_v1'
+
+
+def resolve_transitions(requested, family, mode, scope, contract, auxiliary_scale, parent):
+    """This changes the training objective only. Old runs have no policy field."""
+    if requested not in ('auto', 'off', 'on'):
+        raise ValueError('配置转折与候选学习只支持自动、关闭或启用。')
+    saved = contract.get('levare', {}).get('transitions') if mode == 'resume' else None
+    if saved not in (None, TRANSITION_POLICY):
+        raise ValueError('检查点的配置转折学习版本与本机不一致。')
+    enabled = saved is not None if requested == 'auto' else requested == 'on'
+    if mode == 'resume' and enabled != (saved is not None):
+        raise ValueError('断点续训须沿用配置转折与候选学习设置。要更改请用新目录微调。')
+    if enabled:
+        if family != LEVARE_V2_FAMILY or scope not in ('all', 'music_reading'):
+            raise ValueError('配置转折与候选学习仅支持 Levare v2 新训练、全部参数或音乐读取连接微调。')
+        if not auxiliary_scale:
+            raise ValueError('配置转折与候选学习需要非零辅助任务比重。')
+        if scope == 'music_reading' and not parent.get('levare_author_context'):
+            raise ValueError('旧检查点首次训练配置转折需要选择全部参数微调。')
+    return enabled
+
+
+def resolve_demonstrations(requested, family, mode, scope, contract, *, transitions=False):
+    """Transition ranking must evaluate the writer's own choices."""
     if requested not in ('auto', 'off'):
         raise ValueError('原谱构思示范仅支持自动或关闭。')
     if mode == 'resume' and family == LEVARE_V2_FAMILY:
         saved = contract.get('levare', {}).get('demonstrations', 'auto')
+        if transitions and saved != 'off':
+            raise ValueError('配置转折学习的检查点不能使用原谱构思示范。')
         if saved not in ('auto', 'off') or (requested != 'auto' and requested != saved):
             raise ValueError('断点续训须沿用检查点的原谱构思示范设置。')
         return saved
+    if transitions:
+        return 'off'
     if requested == 'off' and not (family == LEVARE_V2_FAMILY and mode == 'finetune'
                                     and scope in ('all', 'music_reading')):
         raise ValueError('关闭原谱构思示范只适用于 Levare v2 的全部参数或音乐读取连接微调。')

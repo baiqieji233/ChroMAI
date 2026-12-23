@@ -23,6 +23,15 @@ const training = {stage: 'training', epoch: 1, batch: 4000, total: 10000, optimi
   loss: .8, epoch_processed_batches: 4000, epoch_elapsed_sec: 2000};
 function view(task) { return vm.runInNewContext(definitions+'\ncomposerV2TrainingView(task)', {task}); }
 function card(result, name) { return result.cards.flatMap(group=>group[1]).find(row=>row[0]===name)?.[1]; }
+const turnView = view({status:'running',result:{model_family:'levare_v2',
+  effective_settings:{model_family:'levare_v2',levare_transitions:'on'},
+  composer_v2_training_metrics:{...training,levare_losses:{levare_transition_loss:.1},
+      levare_transition_counts:{kept:90,changed:12,pairs:7}},
+  composer_v2_checkpoint_validation:{...rows[1],validation_continuity:{kind_changed:{hits:4,count:10}},
+      validation_transition_candidates:{changes:10,misses:6,recoverable:2,same_kind:3}}}});
+assert.equal(card(turnView,'本次运行 · 延续 / 转折'),'90 / 12');
+assert.equal(card(turnView,'转折未命中时，换候选可命中'),'2 / 6');
+assert.equal(card(turnView,'转折未命中时，三个候选首选相同'),'3 / 6');
 const persisted = view({status:'running', result:{epoch_target:20, composer_v2_training_metrics:training,
   composer_v2_checkpoint_validation:rows[1], composer_v2_validation_history:rows,
   composer_v2_stage:'training'}});
@@ -225,6 +234,16 @@ function readTraining(...args) {
 const fine = readTraining('levare_v2','finetune');
 assert.equal(fine.levare_demonstrations,'off');
 assert.equal(Number(fine.levare_auxiliary_scale),.25);
+trainInputs['#v2TrainLevareTransitions']='on';
+trainInputs['#v2TrainLevareDemonstrations']='auto';
+for (const mode of ['fresh','finetune']) {
+  const paired = readTraining('levare_v2',mode);
+  assert.equal(paired.levare_transitions,'on');
+  assert.equal(paired.levare_demonstrations,'off');
+}
+for (const other of [readTraining('levare_v1','finetune'),readTraining('levare_v2','resume')])
+  assert.ok(!('levare_transitions' in other));
+trainInputs['#v2TrainLevareTransitions']='auto';
 for (const other of [readTraining('levare_v2','fresh'),readTraining('levare_v2','resume'),
                      readTraining('levare_v2','finetune',true),readTraining('levare_v1','finetune'),
                      readTraining('chart_composer_v2','finetune')]) {
@@ -240,6 +259,7 @@ for (const scope of ['auto','all','music_reading']) {
   context.datasetWorkspaceState={autoQualityExcluded:new Set()};
   const inputs=vm.runInNewContext(uiTraining+'\ncomposerV2TrainingPayload()',context);
   assert.equal(inputs.levare_auxiliary_scale,'0');
+  assert.ok(!('levare_transitions' in inputs));
   assert.equal(inputs.levare_demonstrations,'off');
   assert.ok(!('levare_preferences' in inputs));
   assert.equal(inputs.mechanics_manifests.join(','),'b');
@@ -262,7 +282,7 @@ trainInputs['#v2TrainLevareAuxiliaryScale']='0.5';
 assert.equal(readTraining('levare_v2','finetune').levare_preferences,'previous.jsonl');
 assert.equal(readTraining('levare_v2','finetune').levare_demonstrations,'auto');
 const controls = {};
-for (const id of ['levareAuxiliaryScaleField','levareDemonstrationsField','v2TrainLevareAuxiliaryScale',
+for (const id of ['levareTransitionsField','v2TrainLevareTransitions','levareAuxiliaryScaleField','levareDemonstrationsField','v2TrainLevareAuxiliaryScale',
     'v2TrainLevareDemonstrations','levarePreferencesPath','levarePreferencesFile','levarePreferencesHelp'])
   controls['#'+id]={dataset:{},querySelector:()=>({}),value:trainInputs['#'+id]};
 const controlContext = {...trainingContext('levare_v2','finetune'),
@@ -279,6 +299,7 @@ assert.equal(controls['#levareDemonstrationsField'].hidden,true);
 assert.equal(controls['#v2TrainLevareDemonstrations'].disabled,true);
 assert.equal(controls['#levarePreferencesFile'].disabled,true);
 assert.equal(controls['#levarePreferencesPath'].disabled,true);
+assert.equal(controls['#levareTransitionsField'].hidden,true);
 scaleControl.value='0.5';
 updateFields();
 assert.equal(controls['#levareDemonstrationsField'].hidden,false);
@@ -286,7 +307,17 @@ assert.equal(controls['#v2TrainLevareDemonstrations'].disabled,false);
 assert.equal(controls['#levarePreferencesFile'].disabled,false);
 assert.equal(controls['#levarePreferencesPath'].disabled,false);
 assert.equal(controls['#levarePreferencesPath'].value,'previous.jsonl');
+controls['#v2TrainLevareTransitions'].value='on';
+updateFields();
+assert.equal(controls['#levareTransitionsField'].hidden,false);
+assert.equal(controls['#levareDemonstrationsField'].hidden,true);
+controls['#v2TrainLevareTransitions'].value='auto';
 controlContext.currentTrainingMode=()=> 'resume';
+controlContext.checkpointInspection.data.training_contract={levare:{transitions:'paired_continuations_v1',demonstrations:'off'}};
+updateFields();
+assert.equal(controls['#v2TrainLevareTransitions'].value,'on');
+assert.equal(controls['#v2TrainLevareTransitions'].disabled,true);
+assert.equal(controls['#levareDemonstrationsField'].hidden,true);
 controlContext.checkpointInspection.data.training_contract={levare:{auxiliary_scale:0,demonstrations:'off'}};
 updateFields();
 assert.equal(scaleControl.value,'0');

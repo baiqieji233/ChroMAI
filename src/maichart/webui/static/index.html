@@ -467,6 +467,14 @@
     <label class="field">写法学习权重<input id="v2TrainFutureConfigurationWeight" type="number" value="0.05" min="0" max="1" step="any" required><small>默认 0.05，控制真实谱面对写法预测的监督强度。生成时使用模型从音乐预测的结果。</small></label>
     <label class="field">盘面走势学习（实验）<select id="v2TrainSpatialPolicy"><option value="auto" selected>自动（沿用检查点，新模型关闭）</option><option value="off">关闭</option><option value="slide_geometry_v1">仅学习 Slide 轨迹</option><option value="disk_geometry_v1">Slide 轨迹与前文走势</option></select><small>从已有模型试用时请选择微调和新输出目录。前文走势帮助模型根据刚写出的配置选择下一处外键。</small></label>
     <label class="field">星轨写法监督<select id="v2TrainSlideRouteLearning"><option value="auto" selected>自动（默认关闭，续训继承）</option><option value="route_mix_v1">学习星轨种类与远近</option><option value="off">关闭</option></select><small>按原谱学习直线、圆弧和其他星轨的选择，以及简单星实际划多远。</small></label><label class="field" id="composerV2TrainIntentField">编排构思学习（实验）<select id="v2TrainIntentPolicy"><option value="auto" selected>自动（新训练关闭，沿用检查点）</option><option value="off">关闭</option><option value="phrase_intent_v1">启用编排构思学习</option></select><small id="v2TrainIntentHelp">用真人谱面学习乐句走向，生成时据整首音乐和目标难度选构思。从已有模型启用时请选择微调和新输出目录。</small></label>
+    <label class="field" id="levareTransitionsField" hidden>配置转折与候选学习（实验）
+      <select id="v2TrainLevareTransitions">
+        <option value="auto" selected>自动（默认关闭，续训沿用）</option>
+        <option value="on">开启（同时学习延续和转折）</option>
+        <option value="off">关闭</option>
+      </select>
+      <small>对照相似节奏下继续原写法和换音符种类的位置，训练候选与选择。开启后自动关闭原谱构思示范。验证时对照「沿用前面规律的类型」和「打破前面规律的类型」。</small>
+    </label>
     <label class="field" id="levareDemonstrationsField" hidden>原谱构思示范
       <select id="v2TrainLevareDemonstrations">
         <option value="auto" selected>自动（本次微调从 50% 逐渐降至 0）</option>
@@ -2299,12 +2307,12 @@
   </main>
   <script src="/workspace_logs.js"></script>
   <script src="/chart_preview.js?v=20261122-generation-history"></script>
-  <script src="/app.js?v=levare-v2-token-only"></script>
+  <script src="/app.js?v=levare-v2-transitions"></script>
   <script src="/reference_tempo.js?v=levare-v1" onerror="document.getElementById('v2ReferenceBadge').textContent='请重启此 WebUI 服务后刷新'"></script>
   <script src="/v2_intensity.js?v=levare-v1"></script>
   <script src="/review_exchange.js"></script>
   <script src="/candidate_feedback.js?v=20261122-generation-history"></script>
-  <script src="/workspace.js?v=levare-v2-token-only"></script>
+  <script src="/workspace.js?v=levare-v2-transitions"></script>
   <script src="/generation_queue.js?v=levare-v2-validation"></script>
 </body>
 </html>

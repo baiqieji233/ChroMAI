@@ -340,7 +340,8 @@
       ...(mode==='finetune' ? [`微调范围：${nameOf('v2TrainFinetuneScope')}`] : []),
       ...(selectedFamily === 'levare_v2' ? [auxiliary.tokenOnly ? '编排构思 · 保留配置组预测' : '编排构思 · 配置组联合学习',
                                            ...(auxiliary.visible ? [`辅助任务比重 · ${nameOf('v2TrainLevareAuxiliaryScale')}${mode === 'resume' ? '（沿用检查点）' : ''}`] : []),
-                                           ...(auxiliary.editable && !auxiliary.tokenOnly
+                                           ...(auxiliary.transitions ? ['配置转折与候选学习 · 开启，关闭原谱构思示范'] : []),
+                                           ...(auxiliary.editable && !auxiliary.tokenOnly && !auxiliary.transitions
                                               ? [`原谱构思示范 · ${nameOf('v2TrainLevareDemonstrations')}`] : []),
                                            `局部压力与铺垫 · ${nameOf('v2TrainLevarePreparation')}`,
                                            `采音与动作衔接 · ${nameOf('v2TrainLevarePhrasing')}`,

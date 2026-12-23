@@ -122,6 +122,8 @@ class Levare(ComposerV2):
                     dtype=torch.long), persistent=False)
             if config.levare_author_context:
                 from .groups import writer_columns
+                self.register_buffer('turn_kind_ids', torch.tensor(
+                    [codec.ids.get('N:' + k, -1) for k in KINDS], dtype=torch.long), persistent=False)
                 self.register_buffer('group_write_columns', writer_columns(codec, [i for i, _ in pairs]),
                                      persistent=False)
                 self.register_buffer('draft_roles', torch.tensor([
@@ -303,7 +305,7 @@ class Levare(ComposerV2):
             probability = .5
             if hasattr(self, 'levare_group'):
                 probability = (demonstration_probability(self.levare_group.progress)
-                               if self.levare_group.demonstrations else 0.)
+                               if self.levare_group.demonstrations and 'levare_turns' not in batch else 0.)
             editing = batch.get('levare_edit_example', ())
             if self.config.levare_author_context and editing and editing[0]:
                 # The infill exercise shares this plan. Do not hint at the
@@ -1068,8 +1070,17 @@ class Levare(ComposerV2):
         result = super().forward(batch, audio_cache=cache)
         if group_output is not None:
             result.update(group_output['metrics'])
+            if self.training and 'turn_scores' in group_output:
+                from .transitions import objective
+                result['levare_transition_loss'] = objective(
+                    self.levare_group, batch, result['logits'], group_output, self.turn_kind_ids)
             if not self.training:
                 result['levare_group_choices'] = group_output['choice']
+                if batch.get('levare_assess_turns'):
+                    from .transitions import candidate_advice
+                    advice, live = candidate_advice(self.levare_group, group_output,
+                                                    group_output['confidence'][:, :-1, None])
+                    result['levare_candidate_deltas'] = advice - live
         plan = cache['levare_plan']
         if self.config.levare_phrasing and 'levare_pulse_target' in batch:
             from .phrasing import objective
@@ -1206,7 +1217,8 @@ class Levare(ComposerV2):
             metrics['levare_pressure_mass'] = output['levare_pressure_mass']
         if 'levare_phrasing_mass' in output:
             metrics['levare_phrasing_mass'] = output['levare_phrasing_mass']
-        for name, strength in (('levare_pressure_loss', .06), ('levare_anticipation_loss', .04),
+        for name, strength in (('levare_transition_loss', .08),
+                               ('levare_pressure_loss', .06), ('levare_anticipation_loss', .04),
                                ('levare_phrasing_loss', .10),
                                ('levare_interval_loss', .04),
                                ('levare_preparation_loss', .04),

@@ -163,6 +163,12 @@ def check(root):
             assert cli.slide_route_learning == "route_mix_v1" and cli.intensity_curve == config.intensity_policy
             assert cli.hand_plan_policy == config.hand_plan_policy == "contact_memory_v2"
             assert kwargs["result_paths"][0].name == "levare_v2_last.pt"
+            api.start_train(handler, dict(payload, levare_transitions="on", levare_demonstrations="auto"),
+                            runtime=runtime)
+            task, command = runtime._run_subprocess_task.call_args.args[:2]
+            cli = train.parser().parse_args(command[2:])
+            assert cli.levare_transitions == task.result["effective_settings"]["levare_transitions"] == "on"
+            assert cli.levare_demonstrations == "off"
 
     source = root / "audio.wav"
     source.touch()
@@ -179,6 +185,14 @@ def check(root):
             assert "--validation-every-saves" not in command
             assert task.result["effective_settings"]["validation_every_saves"] == (1 if stored is None else stored)
         check_token_only(root, settings, inspection, parent, handler, runtime)
+        from maichart.levare.family import TRANSITION_POLICY
+        inspection["training_contract"] = dict(finetune_scope="all", levare=dict(
+            transitions=TRANSITION_POLICY, demonstrations="off", auxiliary_scale=.25))
+        api.start_train(handler, dict(settings, mode="resume", init_checkpoint=str(parent),
+                        checkpoint_dir=str(root/"resume_turn")), runtime=runtime)
+        task, command = runtime._run_subprocess_task.call_args.args[:2]
+        cli = train.parser().parse_args(command[2:])
+        assert cli.levare_transitions == "on" and cli.levare_demonstrations == "off"
         options = dict(model_family="levare_v2", audio=str(source), checkpoint=str(parent))
         songs = [dict(id=mode, settings=dict(options, strict_inner=mode)) for mode in (*modes, "invalid")]
         rows, commands = generation_queue._prepare(dict(songs=songs), runtime)
