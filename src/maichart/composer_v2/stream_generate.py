@@ -689,6 +689,38 @@ class EventSampler(WindowSampler):
         split = time.index(self.codec.phase_id)
         return Fraction(int(''.join(self.codec.digits[i] for i in time[1:split]))) + self.codec.phases[time[-1]]
 
+    def recovery_time(self, target, after, end):
+        """Recover a clock when the retry tree closed before selecting a phase."""
+        # Only here is there no model onset to preserve. Keep decimal prefixes
+        # local: a blocked 280 must not become a jump to e.g. 1280.
+        limit = min(end, max(0, math.floor(after)) + 2)
+        self._rewind(target)
+        time = []
+        while not time or time[-1] not in self.codec.phases:
+            choices = tuple(t for t in self.codec.time_choices(time, after, limit)
+                            if t != self.codec.eos_id)
+            if not choices:
+                return None
+            time.append(choices[0] if len(choices) == 1 else
+                        _sample(self._logits(target + time), choices, self.generator, 0., 1.))
+        return self._time_beat(time)
+
+    def recovery_taps(self, target, beat):
+        """Rank single contacts at this onset without sampling another duration."""
+        codec = self.codec
+        tap = codec.ids.get('N:tap')
+        if tap is None:
+            return ()
+        pads = [i for i in codec.allowed_atom_next([tap])
+                if codec.tokens[i].startswith('P:') and codec.end_note_id in codec.allowed_atom_next([tap, i])]
+        if not pads:
+            return ()
+        self._rewind(target)
+        scores = self._logits(target + codec._time(beat) + [tap])[pads].float().tolist()
+        if not all(map(math.isfinite, scores)):
+            raise ValueError('Nonfinite recovery logits')
+        return [codec.tokens[i][2:] for _, i in sorted(zip(scores, pads), reverse=True)]
+
     def _sample_time(self, target, after, end, bounds, fg, *, review_stop=False):
         lower, upper = bounds if bounds else (after, end)
         opening_floor = getattr(getattr(self, 'song', None), 'first_event_after', -1)
@@ -900,9 +932,22 @@ class EventSampler(WindowSampler):
                     if count+len(_atom_heads(text))==wanted and fg.transition(event_beat,(*completed_atoms,text)) is None:
                         allowed=tuple(t for t in allowed if t!=self.codec.end_note_id)
                         self._restart_close=self.codec.end_note_id
-            if proven and not allowed and self._restart_close is None:
+            if not allowed and self._restart_close is None:
                 self.reject(out)
-            token=self.next(target+out,allowed,action=True);out.append(token)
+            try:
+                token=self.next(target+out,allowed,action=True)
+            except (GrammarDeadEnd,RetrySpaceExhausted,RefreshContext) as error:
+                # A proof veto fires *before* [END_EVENT]. Retain the onset
+                # and closed atoms for recovery, never the forbidden tokens.
+                if not isinstance(error,GrammarDeadEnd):
+                    error.diagnostic={}
+                if not rejected_closures or error.diagnostic.get('reason')!='proven_conflict_replan':
+                    error.diagnostic.update(event_beat=str(event_beat),completed_atoms=list(completed_atoms))
+                    raise
+                # The proof guard rejected this duration before emitting its
+                # close. Share the normal recovery below, never return it.
+                token=rejected_closures[0]
+            out.append(token)
             if token in rejected_closures:
                 self.reject(out)
                 self.retry_stats['grid_duration_rejections']=self.retry_stats.get('grid_duration_rejections',0)+1
@@ -1003,8 +1048,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         audit_path=Path(args.output).resolve().with_suffix('.candidate_audit.jsonl')
         audit_path.parent.mkdir(parents=True,exist_ok=True);audit_path.write_text('',encoding='utf-8')
     from .exhaustion import (
-        resolve_policy, admit_physical_conflict, conflict_assessment, downgrade_or_skip_conflict,
-        recover_grid_duration,
+        resolve_policy, admit_physical_conflict, conflict_assessment, recover_continuation,
     )
     exhaustion_policy=resolve_policy(getattr(args,'exhaustion_policy','auto'),config.sequence_policy)
     song=ComposerV2Song(audio_path.stem,audio_path,audio_path,5,args.level,[],clock,end,condition,audio=audio,condition_known=known)
@@ -1145,6 +1189,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         if values is not None:
             hand_records[point.beat] = (point, point.note_text, values)
 
+    require_event=False
     while not done:
         progress.position(clock,points[-1].beat if points else Fraction(0),audio.duration_sec,events=len(points))
         if sampler is None:
@@ -1159,10 +1204,12 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                 references.append(sampler.reference)
         after=max(points[-1].beat if points else Fraction(-1),after_floor)
         selected=None;failed_beat=after;need_refresh=False;conflict_sources=set();rejected=[];history_edited=False
-        duration_failures=[];accepted_omissions=frozenset()
+        duration_failures=[];blocked={};accepted_omissions=frozenset()
         prefix_key=tuple((p.beat,p.note_text) for p in points) if native_memo else None
         known_failed=native_memo.get(prefix_key,{}) if prefix_key is not None else {}
-        failed_any=False
+        # Neither a context refresh nor a skip is a successful commit.
+        failed_any=require_event
+        timing_exhausted=False
         sampler._active_guard=guard
         for attempt in range(attempts):
             if attempt:progress.update(stage='retrying')
@@ -1270,6 +1317,8 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                             getattr(sampler,'reject_free',sampler.reject)(encoded)
                         conflict_sources.update(Fraction(b) for issue in details for b in issue['note_beats'])
                         if reason=='new_miacode_runtime_hard_conflict':rejected.append((point,details))
+                        elif points and reason in ('parse_or_action_past_audio_end','repeated_head_too_soon'):
+                            blocked.setdefault(point.beat,[]).append(point.note_text)
                         repairs.append(dict(beat=str(point.beat),note_text=point.note_text,reason=reason,
                             conflicts=details,cached_rejection=cached));continue
                     if candidate_count==1 or used_phrase or queued is not None:
@@ -1302,23 +1351,38 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                             selected_note_text=selected[1].note_text,candidates=event_rank_rows))
                         event_rankings=event_rankings[-16:]
                     break
-            except RetrySpaceExhausted:
-                retry_stats['exhausted_subtrees']=retry_stats.get('exhausted_subtrees',0)+1;break
             except GridDurationRejected as error:
                 failed_any=True
                 failed_beat=error.beat
                 duration_failures.append(error)
                 repairs.append(error.diagnostic())
-            except RefreshContext:
-                if not committed_in_context:
-                    repairs.append(dict(reason='event_component_budget_exhausted',after=str(after)))
-                    continue
-                need_refresh=True;break
+            except (GrammarDeadEnd,RetrySpaceExhausted,RefreshContext) as error:
+                info=getattr(error,'diagnostic',{})
+                if isinstance(error,RefreshContext) and committed_in_context:
+                    failed_any=failed_any or 'event_beat' in info
+                    need_refresh=True
+                    break
+                failed_any=True
+                if 'event_beat' in info:
+                    failed_beat=Fraction(info['event_beat'])
+                    blocked.setdefault(failed_beat,[]).append('/'.join(info.get('completed_atoms',())))
+                else:
+                    timing_exhausted=True
+                if isinstance(error,RetrySpaceExhausted):
+                    retry_stats['exhausted_subtrees']=retry_stats.get('exhausted_subtrees',0)+1
+                    break
+                if isinstance(error,RefreshContext):
+                    repairs.append(dict(reason='event_component_budget_exhausted',after=str(after),grammar=info))
+                else:
+                    repairs.append(dict(reason=str(error),after=str(after),grammar=info))
             except ValueError as error:
-                repairs.append(dict(reason=str(error),after=str(after),
-                    **({'grammar':error.diagnostic} if isinstance(error,GrammarDeadEnd) else {})))
+                failed_any=True
+                repairs.append(dict(reason=str(error),after=str(after)))
         if done:break
-        if need_refresh:sampler=None;continue
+        if need_refresh:
+            require_event=failed_any
+            sampler=None
+            continue
         if selected is None and points and getattr(args,'forward_feasibility',None)=='proven_v1':
             from maichart.generation.muri.model import TPS
             if audio.duration_sec-clock.at(points[-1].beat)<=1./TPS:
@@ -1353,37 +1417,6 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                 omitted_history=frozenset()
                 after_floor=points[-1].beat if points else song.first_event_after
                 print('composer_v2_rollback '+json.dumps(report),flush=True);continue
-            elif exhaustion_policy=='downgrade_or_skip':
-                resolved=downgrade_or_skip_conflict(guard,rejected,after)
-                if duration_failures and (resolved is None or resolved['kind']=='skipped_beat'):
-                    duration_result=recover_grid_duration(guard,codec,duration_failures,after,end)
-                    if duration_result is not None and (
-                        resolved is None or duration_result['kind']=='downgraded'
-                        or duration_result['skip_until_beat']<resolved['skip_until_beat']
-                    ):
-                        resolved=duration_result
-                if resolved is not None:
-                    pending_phrase.clear()
-                    if resolved['kind']=='downgraded':
-                        point=resolved['point']
-                        trial=resolved['guard']
-                        entry=dict(kind='downgraded',beat=str(point.beat),original=resolved['original'],
-                            replacement=resolved['replacement'],operation=resolved['operation'],after=str(after))
-                        if 'duration_failure' in resolved:
-                            entry['duration_failure']=resolved['duration_failure']
-                        downgraded_or_skipped.append(entry)
-                        encoded=resolved.get('encoded')
-                        selected=(.5,point,codec.encode_points([point]) if encoded is None else encoded,trial)
-                        print('composer_v2_conflict_downgraded '+json.dumps(entry,ensure_ascii=False),flush=True)
-                    elif resolved['kind']=='skipped_beat':
-                        skip_to=resolved['skip_until_beat']
-                        entry=dict(kind='skipped_beat',skipped_until_beat=str(skip_to),after=str(after))
-                        downgraded_or_skipped.append(entry)
-                        repairs.append(dict(reason=resolved.get('reason','exhaustion_skipped_locked_beat'),
-                                            after=str(after),skipped_until=str(skip_to)))
-                        after_floor=max(after_floor,skip_to)
-                        print('composer_v2_conflict_beat_skipped '+json.dumps(entry,ensure_ascii=False),flush=True)
-                        continue
             # The explicit proof-only mode must not re-admit a known
             # rejected completion when its recovery budget runs out.
             if exhaustion_policy=='report' and getattr(args,'forward_feasibility',None)!='proven_v1':
@@ -1397,6 +1430,35 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                     bypassed_events.append(warning)
                     selected=(.5,point,codec.encode_points([point]),trial)
                     print('composer_v2_conflict_admitted '+json.dumps(warning,ensure_ascii=False),flush=True)
+        if selected is None and exhaustion_policy!='stop' and (blocked or rejected or duration_failures or timing_exhausted):
+            # No rollback credit is required for a strictly forward step.
+            # In particular proven_v1 rejects the close token before there
+            # is a completed conflict for report mode to consider.
+            resolved=recover_continuation(guard,codec,after,end,rejected,duration_failures,blocked,
+                reselect_time=(lambda: sampler.recovery_time(target,after,end))
+                    if timing_exhausted and hasattr(sampler,'recovery_time') else None,
+                rank_taps=(lambda beat: sampler.recovery_taps(target,beat))
+                    if hasattr(sampler,'recovery_taps') else None)
+            if resolved is not None:
+                pending_phrase.clear()
+                if resolved['kind']=='skipped_beat':
+                    require_event=True
+                    after_floor=resolved['skip_until_beat']
+                    entry=dict(kind='skipped_beat',skipped_until_beat=str(after_floor),after=str(after),
+                               reason=resolved['reason'])
+                    downgraded_or_skipped.append(entry)
+                    repairs.append(dict(reason=entry['reason'],after=str(after),skipped_until=str(after_floor)))
+                    print('composer_v2_conflict_beat_skipped '+json.dumps(entry),flush=True)
+                    continue
+                point=resolved['point']
+                entry=dict(kind='downgraded',beat=str(point.beat),original=resolved['original'],
+                    replacement=resolved['replacement'],operation=resolved['operation'],after=str(after))
+                if 'duration_failure' in resolved:
+                    entry['duration_failure']=resolved['duration_failure']
+                downgraded_or_skipped.append(entry)
+                encoded=resolved.get('encoded') or codec.encode_points([point])
+                selected=(.5,point,encoded,resolved['guard'])
+                print('composer_v2_conflict_downgraded '+json.dumps(entry,ensure_ascii=False),flush=True)
         if selected is None:
             from .diagnostics import write_failure_snapshot
             diagnostic=write_failure_snapshot(args.output,dict(after=str(after),checkpoint=str(args.checkpoint),seed=args.seed,
@@ -1417,6 +1479,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         if args.max_events and len(points)>=args.max_events:raise ValueError('max_events would truncate the chart; increase the limit')
         # Alternatives may have changed decoder KV: retain only the unchanged prefix.
         points.append(point)
+        require_event=False
         if hand_records is not None:record_hand(point,encoded)
         if committed_hands is not None and not (history_edited or accepted_omissions):
             actual=[*target,*encoded]
@@ -1595,6 +1658,8 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         retry_policy='native_rejected_completion_conditioning_v1',retry_stats=retry_stats,
         exhaustion_policy=exhaustion_policy,bypassed_events=bypassed_events,
         downgraded_or_skipped_events=downgraded_or_skipped,
+        simplified_events_count=sum(e['kind']=='downgraded' for e in downgraded_or_skipped),
+        skipped_onsets_count=sum(e['kind']=='skipped_beat' for e in downgraded_or_skipped),
         accepted_with_conflicts_count=len(bypassed_events),
         physics_status='unresolved_conflicts' if bypassed_events else 'no_bypassed_conflicts',
         candidate_policy='next_complete_event_same_onset_atom_count',temperature=args.temperature,top_p=args.top_p,

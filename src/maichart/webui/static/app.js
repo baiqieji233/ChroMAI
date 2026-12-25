@@ -411,6 +411,11 @@ function strictInnerSummary(stats) {
 
 function composerV2CompletionMessage(task) {
   const batch=task.result?.composer_v2_batch;
+  const recoveryNote = rows => {
+    const simplified = rows.reduce((n, row) => n + (row.simplified_events_count || 0), 0);
+    const skipped = rows.reduce((n, row) => n + (row.skipped_onsets_count || 0), 0);
+    return (simplified ? `，原拍位简化或重选 ${simplified} 次` : '') + (skipped ? `，跳过受限落点 ${skipped} 次` : '');
+  };
   const label = composerFamilyLabel(task.result?.model_family);
   const fallbackMessage = "Beat This 不可用，本次使用备用节拍检测。首拍如有偏移，可从参考谱导入时间轴。";
   if(batch && Array.isArray(batch.charts)) {
@@ -418,7 +423,7 @@ function composerV2CompletionMessage(task) {
     const gapRetries=batch.charts.reduce((sum,x)=>sum+Number(x.music_gap_retries||0),0);
     const fallback = batch.timing_backend === 'librosa_flux_dynamic_bpm_v2' ? fallbackMessage : '';
     const inner = batch.strict_inner && strictInnerSummary(batch.strict_inner);
-    return `${label} 批量生成结束，成功 ${batch.completed}/${batch.count} 张${batch.failed?`，失败 ${batch.failed} 张（详见批量报告）`:''}${conflicts?`，共放行 ${conflicts} 个冲突事件`:''}${gapRetries?`，长空白重采 ${gapRetries} 次`:''}。${inner ? inner + '。' : ''}${fallback}顶部预览可逐张切换，输出位于各自的 seed 目录。`;
+    return `${label} 批量生成结束，成功 ${batch.completed}/${batch.count} 张${batch.failed?`，失败 ${batch.failed} 张（详见批量报告）`:''}${conflicts?`，共放行 ${conflicts} 个冲突事件`:''}${recoveryNote(batch.charts)}${gapRetries?`，长空白重采 ${gapRetries} 次`:''}。${inner ? inner + '。' : ''}${fallback}顶部预览可逐张切换，输出位于各自的 seed 目录。`;
   }
   const report=task.result?.composer_v2_report||{},timing=report.timing;
   const fallback = timing?.backend?.name === 'librosa_flux_dynamic_bpm_v2' ? fallbackMessage : '';
@@ -435,7 +440,7 @@ function composerV2CompletionMessage(task) {
   const strict = report.strict_inner;
   const strictNote = strict?.status === "failed" ? "，严格内无检查未完成"
     : strict?.mode && strict.mode !== "off" ? `，严格内无确认 ${strict.confirmed} 处，待核对 ${strict.uncertain} 处` : "";
-  const base=(count>0?`${label} 生成完成（放行 ${count} 个冲突事件）`:`${label} 生成完成`)+referenceNote+gapNote+paceNote+strictNote;
+  const base=(count>0?`${label} 生成完成（放行 ${count} 个冲突事件）`:`${label} 生成完成`)+recoveryNote([report])+referenceNote+gapNote+paceNote+strictNote;
   if(timing?.automatic_tempo_map_applied) {
     const map=timing.effective_tempo_map||[];
     const source=timing.tempo_source==='audio_local_ratio'?'，局部检测':'';
@@ -5265,7 +5270,7 @@ function composerV2ProgressState(task) {
       const stem=String(settings.output||'maidata.txt').split(/[\\/]/).pop().replace(/\.[^.]+$/,'');
       rows=Array.from({length:Math.min(32,batch.count)},(_,i)=>{
         const index=i+1,done=terminal.find(row=>row.index===index),seed=Number(settings.seed||0)+i;
-        if(done)return {...done,stage:done.status,progress:1};
+        if(done)return {...done,stage:done.status,progress:done.status==='completed'?1:0};
         const active=batch.active?.includes(index);
         return {index,seed,status:active?'running':'unknown',stage:active?'generating':'unknown',
           log:base?`${base}/${String(index).padStart(2,'0')}_seed_${seed}/${stem}.generation.log`:null};
@@ -5331,7 +5336,11 @@ function renderGenerationProgress(task) {
       row.stall ? '疑似卡滞' : generationStageLabel(row.stage);
     heading.append(name,stage);card.append(heading);
     const detail=document.createElement('p');
-    const percent = row.status === 'completed' ? 100 : Math.min(99,Math.floor((row.progress||0)*100));
+    // Older batch reports set progress to 1 even on failure. The committed
+    // song position still tells us how much of this chart was written.
+    const fraction = row.status==='failed' && Number.isFinite(row.audio_sec) && row.audio_duration_sec>0
+      ? row.audio_sec / row.audio_duration_sec : row.progress || 0;
+    const percent = row.status === 'completed' ? 100 : Math.min(99,Math.floor(fraction*100));
     detail.textContent=[row.audio_duration_sec?`${generationTime(row.audio_sec)} / ${generationTime(row.audio_duration_sec)}（${percent}%）`:null,
       row.events!=null?`${row.events} 个事件`:null,row.elapsed_sec!=null?`用时 ${generationTime(row.elapsed_sec)}`:null,
       row.stall?generationStallDetail(row.stall):running&&row.status==='running'&&Number.isFinite(row.eta_sec)?`预计还需约 ${generationTime(row.eta_sec)}`:null].filter(Boolean).join(' · ');

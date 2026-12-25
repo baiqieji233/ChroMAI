@@ -69,7 +69,10 @@ def _clock(seconds):
 def _chart_text(value):
     text=f"第 {value.get('index',1)} 张 · seed {value.get('seed','—')} · {STAGES.get(value.get('stage'),'正在生成')}"
     if value.get('audio_duration_sec'):
-        percent=100 if value.get('status') in {'completed','failed'} else min(99,int(100*float(value.get('progress',0))))
+        fraction=float(value.get('progress',0))
+        if value.get('status')=='failed' and value.get('audio_sec') is not None and float(value['audio_duration_sec'])>0:
+            fraction=float(value['audio_sec'])/float(value['audio_duration_sec'])
+        percent=100 if value.get('status')=='completed' else min(99,int(100*fraction))
         text+=f" · {_clock(value.get('audio_sec',0))}/{_clock(value['audio_duration_sec'])}（{percent}%）"
     if 'events' in value:text+=f" · {value['events']} 个事件"
     if value.get('eta_sec') is not None:text+=' · 预计还需约 '+_clock(value['eta_sec'])

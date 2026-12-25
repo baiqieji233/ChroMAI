@@ -64,6 +64,9 @@ def _generate_one(item,index,**overrides):
         entry=dict(index=index,seed=item.seed,output=item.output,status='completed',
             report=str(output.with_suffix('.composer_v2.json')),events=metadata.get('events'),
             sha256=_digest(output),accepted_with_conflicts_count=metadata.get('accepted_with_conflicts_count',0))
+        for key in ('simplified_events_count', 'skipped_onsets_count'):
+            if metadata.get(key):
+                entry[key] = metadata[key]
         strict = metadata.get('strict_inner')
         if strict and strict.get('mode') in ('report', 'enforce'):
             entry['strict_inner'] = {k: strict[k] for k in ('mode', 'confirmed', 'uncertain', 'status') if k in strict}
@@ -80,7 +83,8 @@ def _generate_one(item,index,**overrides):
     entry.update(worker_pid=os.getpid(),started_at=started,
                  finished_at=datetime.now().isoformat(timespec='milliseconds'),elapsed_sec=time.perf_counter()-stamp)
     progress.update(force=True, status=entry['status'], stage=entry['status'],
-                    progress=1., events=entry.get('events', progress.state.get('events', 0)))
+                    progress=1. if entry['status']=='completed' else progress.state['progress'],
+                    events=entry.get('events', progress.state.get('events', 0)))
     return entry
 
 
@@ -122,7 +126,7 @@ def _parallel_chart(item,index,snapshot,digest,timing):
             entry=_generate_one(item,index,model_override=model,payload_override=payload,prepared_override=prepared)
         except Exception as exc:
             traceback.print_exc();entry=_failed(item,index,exc)
-            item._generation_progress.update(force=True, stage='failed', status='failed', progress=1.)
+            item._generation_progress.update(force=True, stage='failed', status='failed')
         if entry['status']=='failed':
             import torch
             if _WORKER_STATE is not None:
@@ -147,7 +151,10 @@ def _record(report,entry,manifest):
             counts['uncertain'] += strict['uncertain']
     for row in report.get('chart_progress', []):
         if row['index'] == entry['index']:
-            row.update(status=entry['status'], stage=entry['status'], progress=1.,
+            # batch_fraction counts a failed worker as finished, but the chart
+            # itself must retain the position reached before the failure.
+            row.update(status=entry['status'], stage=entry['status'],
+                       progress=1. if entry['status']=='completed' else row.get('progress', 0.),
                        events=entry.get('events', row.get('events', 0)),
                        elapsed_sec=entry.get('elapsed_sec', row.get('elapsed_sec', 0)), updated_at=time.time())
             if entry.get('error'):row['error']=entry['error'][:500]
@@ -195,7 +202,7 @@ def _run_parallel(items,report,manifest,snapshot,digest,timing):
                 # A child's "completed" line means it is returning its result;
                 # only future.result() publishes the terminal chart status.
                 row['status']='running'
-                if row.get('stage') in ('completed','failed'):row['stage']='exporting'
+                if row.get('stage')=='completed':row['stage']='exporting'
             if time.monotonic()-last_report>=2. or done:
                 _write(manifest,report);_emit(report,report['active'][0])
                 last_report=time.monotonic()
@@ -309,7 +316,10 @@ def generate_batch(args):
             for index,item in enumerate(items,1):
                 def update(data, index=index):
                     report['chart_progress'][index-1].update(data)
-                    if data.get('status') in {'completed','failed'}:
+                    if data.get('status')=='failed':
+                        # _record publishes the terminal status together with the error.
+                        return
+                    if data.get('status')=='completed':
                         report['chart_progress'][index-1].update(status='running',stage='exporting',progress=.995)
                     _write(manifest,report);_emit(report,index)
                 item._generation_progress=GenerationProgress(item.seed,index=index,count=args.count,emit=update)

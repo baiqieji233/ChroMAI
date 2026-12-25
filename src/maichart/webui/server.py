@@ -161,7 +161,8 @@ class TaskState:
             report = result.get('composer_v2_report')
             if summary and isinstance(report, dict):
                 fields = ('timing', 'seed', 'candidates', 'sampling_policy', 'recovery_budget_scope',
-                          'recovery_budget', 'rollback_windows', 'accepted_with_conflicts_count', 'conflict_report')
+                          'recovery_budget', 'rollback_windows', 'accepted_with_conflicts_count', 'conflict_report',
+                          'simplified_events_count', 'skipped_onsets_count')
                 brief = {k: report[k] for k in fields if k in report}
                 for key, names in (('phrase_search', ('ranking_policy', 'rank_policy')),
                                    ('phrase_intent', ('status', 'requested', 'max_logit_shift', 'active_operations', 'learned_status', 'temperature', 'top_p')),

@@ -24,10 +24,10 @@ def downgrade_or_skip_conflict(guard,rejected,after):
     from .codec import explicit_note_atoms
     import re
     candidates_seen=set()
-    latest_beat=None
+    earliest_beat=None
     for point,_ in rejected:
         if point.beat<=after:continue
-        if latest_beat is None or point.beat>latest_beat:latest_beat=point.beat
+        if earliest_beat is None or point.beat<earliest_beat:earliest_beat=point.beat
         atoms=list(explicit_note_atoms(point.note_text))
         # 1) Proper single-atom subsets of a chord.
         if len(atoms)>1:
@@ -60,8 +60,8 @@ def downgrade_or_skip_conflict(guard,rejected,after):
                     return dict(kind='downgraded',point=sub,guard=trial,
                                 original=point.note_text,replacement=simple,
                                 operation='downgrade_sustain_to_pulse')
-    if latest_beat is not None:
-        return dict(kind='skipped_beat',skip_until_beat=latest_beat)
+    if earliest_beat is not None:
+        return dict(kind='skipped_beat',skip_until_beat=earliest_beat)
     return None
 
 
@@ -98,6 +98,62 @@ def recover_grid_duration(guard, codec, failures, after, end):
                             original=None, replacement=text, operation=operation,
                             duration_failure=failure.diagnostic())
     return dict(kind='skipped_beat', skip_until_beat=beat, reason='exhaustion_skipped_invalid_duration')
+
+
+def recover_continuation(guard, codec, after, end, rejected, durations, blocked, *,
+                         reselect_time=None, rank_taps=None):
+    """Resume at the earliest attempted onset without admitting a proof veto.
+
+    A token-level rejection may leave a time and some atoms, or no time
+    at all. Only a checked, re-encodable *complete* event can be committed.
+    Otherwise move the exclusive sampling floor, never the chart clock.
+    """
+    from maichart.event_timing import EventPoint
+    from .generate import _check_window
+
+    beats = {p.beat for p, _ in rejected} | {d.beat for d in durations} | set(blocked)
+    beat = min((b for b in beats if after < b < end), default=None)
+    if beat is None and reselect_time is not None:
+        beat = reselect_time()
+    if beat is None or not after < beat < end:
+        return None
+    duration = recover_grid_duration(guard, codec, [d for d in durations if d.beat == beat], after, end)
+    if duration and duration['kind'] == 'downgraded':
+        return duration
+
+    candidates = [(p, issues) for p, issues in rejected if p.beat == beat]
+    for text in dict.fromkeys(blocked.get(beat, ())):
+        if not text:
+            continue
+        point = EventPoint(beat, text)
+        try:
+            encoded = codec.encode_points([point])
+        except ValueError:
+            continue
+        # A completed part of a longer chord can itself be legal. Always
+        # recheck it: the proof may also have rejected this exact ending.
+        trial, _ = _check_window(guard, [point])
+        if trial is not None:
+            return dict(kind='downgraded', point=point, guard=trial, encoded=encoded, original=None,
+                        replacement=text, operation='keep_completed_atoms')
+        candidates.append((point, []))
+    reduced = downgrade_or_skip_conflict(guard, candidates, after)
+    if reduced and reduced['kind'] == 'downgraded':
+        try:
+            reduced['encoded'] = codec.encode_points([reduced['point']])
+        except ValueError:  # Older vocabularies may lack the reduced kind.
+            pass
+        else:
+            return reduced
+    if rank_taps is not None:
+        for pad in rank_taps(beat):
+            point = EventPoint(beat, pad)
+            trial, _ = _check_window(guard, [point])
+            if trial is not None:
+                return dict(kind='downgraded', point=point, guard=trial, original=None,
+                            replacement=pad, operation='reselect_legal_tap')
+    return duration or dict(kind='skipped_beat', skip_until_beat=beat,
+                            reason='exhaustion_skipped_locked_beat')
 
 
 def admit_physical_conflict(guard,rejected,after):

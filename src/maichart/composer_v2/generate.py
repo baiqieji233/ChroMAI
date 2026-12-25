@@ -142,7 +142,7 @@ def parser():
         help='auto: the reference the checkpoint was trained with; aligned: beat-synchronous aligned choice '
              '(training-free for older continuous checkpoints, already built into aligned_rhythm_v1)')
     result.add_argument('--exhaustion-policy',choices=('auto','report','stop','downgrade_or_skip'),default='auto',
-        help='auto: continuous checkpoints continue physical conflicts with a report; downgrade_or_skip: reduce or skip beat with zero hard Muri; stop: raise on exhaustion')
+        help='auto: continuous checkpoints continue and report, simplifying or skipping a blocked onset when needed; downgrade_or_skip: never admit a hard conflict; stop: raise on exhaustion')
     return result
 
 
